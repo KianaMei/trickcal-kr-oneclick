@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 运行时拉取的二进制、原表、备份与生成产物
+work_pull/
+backups/
+output/
+cache/
+
+# 未压缩的大体积翻译记忆（仓库只跟踪压缩后的 tm/master_tm.json.gz）
+tm/master_tm.json
+
+# 本地临时补充表与日志
+custom_extra.tsv
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

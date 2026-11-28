@@ -1,0 +1,8 @@
+UnityPy>=1.25.0
+pycryptodome>=3.20.0
+lz4>=4.3.0
+msgpack>=1.0.0
+pyelftools>=0.31
+capstone>=5.0.0
+unicorn>=2.0.0
+numpy>=1.24.0
