@@ -30,6 +30,9 @@ from unicorn.arm64_const import (
     UC_ARM64_REG_W1,
     UC_ARM64_REG_W19,
     UC_ARM64_REG_X0,
+    UC_ARM64_REG_X1,
+    UC_ARM64_REG_X2,
+    UC_ARM64_REG_PC,
     UC_ARM64_REG_X20,
     UC_ARM64_REG_X21,
     UC_ARM64_REG_X29,
@@ -82,7 +85,8 @@ def find_libpa_in_dir(lib_dir: str) -> Optional[str]:
                     s.name for s in dynsym.iter_symbols()
                     if s["st_shndx"] != "SHN_UNDEF" and s.name and re.fullmatch(r"q[0-9a-f]{16}", s.name)
                 ]
-                if len(q_exps) < 6:
+                # 1.6.91 有 >=6 个 q[16hex] 导出(6 槽位)；10704 起只剩 1 个(返回置换后的函数表)
+                if not q_exps:
                     continue
                 sec_t = elf.get_section_by_name(".text")
                 if not sec_t:
@@ -492,11 +496,263 @@ def derive_master_key_v2(il2cpp_path: str, pa_path: str) -> dict:
 
 
 # =============================================================================
-# 2. 表文件加解密 (v2: 1.6.91+ | v1: 1.6.55~1.6.61) 与 SplitMix64 text-key 哈希
+# 1b. 10704+ (2026-12-10) 动态密钥提取 v3：运行时种子 + Unicorn 仿真密钥状态机
+#
+# 10704 版 libpa*.so 再次改架构：
+#   - 导出只剩 1 个 q[16hex]（返回 33 槽位置换函数表）+ JNI_OnLoad，旧版 6 槽位特征失效；
+#   - 32 字节种子不再一次传入，而是由 il2cpp 分 4 段(各 8 字节)经不同槽位喂入 libpa 的 .bss；
+#   - 摘要 = 定制哈希(phdr 片段 + 种子 + 另两段 32 字节素材)，缓存于 libpa .bss；
+#   - MASTER_KEY 由 16 个处理函数组成的状态机(初态/终态常量 + 选择表)从摘要派生，每次解密现算。
+# 所以 v3 不再去静态追 il2cpp 的 4 段种子，而是：游戏运行时用 root 从进程读出 libpa 的
+# .data+.bss(只读)，把整段运行时数据装进 Unicorn，直接调用 libpa 自己的“取密钥”函数。
+# 函数地址不写死：SplitMix64 常量 0x94D049BB133111EB -> 文本键哈希函数 -> 其懒加载初始化
+# 调用(HMAC 封装, 含 ipad 0x36/opad 0x5c) -> 封装内首个 bl 即取密钥函数。
 # =============================================================================
 
-def magic4_of(mk: bytes) -> bytes:
-    return hmac.new(mk, b"check", hashlib.sha256).digest()[:4]
+SM_C3 = 0x94D049BB133111EB  # SplitMix64 第 3 常量，算法固定，用来定位 text-key 哈希函数
+
+
+def eh_frame_functions(elf: ELFFile) -> List[Tuple[int, int]]:
+    """从 .eh_frame_hdr 二分表读出全部函数 (start, size)。"""
+    hdr = elf.get_section_by_name(".eh_frame_hdr")
+    if hdr is None:
+        raise RuntimeError("无 .eh_frame_hdr")
+    raw = hdr.data()
+    base = int(hdr["sh_addr"])
+    p = 4
+
+    def rd(enc: int) -> int:
+        nonlocal p
+        fmt, app = enc & 0x0F, enc & 0x70
+        if fmt in (0x03, 0x0B):
+            v = struct.unpack_from("<i" if fmt == 0x0B else "<I", raw, p)[0]
+            p += 4
+        elif fmt == 0x02:
+            v = struct.unpack_from("<H", raw, p)[0]
+            p += 2
+        elif fmt == 0x0A:
+            v = struct.unpack_from("<h", raw, p)[0]
+            p += 2
+        else:
+            raise RuntimeError(f"不支持的 eh_frame_hdr 编码 {enc:#x}")
+        return v + (base if app == 0x30 else 0)
+
+    rd(raw[1])
+    cnt = rd(raw[2])
+    tab = sorted((rd(raw[3]), rd(raw[3])) for _ in range(cnt))
+    return [(tab[i][0], (tab[i + 1][0] if i + 1 < cnt else tab[i][0] + 0x1000) - tab[i][0]) for i in range(cnt)]
+
+
+def function_of(funcs: List[Tuple[int, int]], va: int) -> Optional[Tuple[int, int]]:
+    import bisect
+    starts = [f[0] for f in funcs]
+    i = bisect.bisect_right(starts, va) - 1
+    if i >= 0 and funcs[i][0] <= va < funcs[i][0] + funcs[i][1]:
+        return funcs[i]
+    return None
+
+
+def _find_imm_builder(so_bytes: bytes, elf: ELFFile, value: int) -> List[int]:
+    """在 .text 中查找 movz+movk 序列拼出 64 位立即数的指令地址。"""
+    text = elf.get_section_by_name(".text")
+    tb, to, ts = int(text["sh_addr"]), int(text["sh_offset"]), int(text["sh_size"])
+    arr = np.frombuffer(so_bytes[to:to + ts], dtype="<u4").astype(np.int64)
+    pcs = tb + np.arange(len(arr), dtype=np.int64) * 4
+    halves = [(value >> (16 * k)) & 0xFFFF for k in range(4)]
+    idx = np.where((arr & 0x7F800000) == 0x52800000)[0]
+    w = arr[idx]
+    out = []
+    for k in np.where(((w >> 5) & 0xFFFF) == halves[0])[0]:
+        i = idx[k]
+        rd = w[k] & 31
+        ok = True
+        for h in range(1, 4):
+            if halves[h] == 0:
+                continue
+            if i + h >= len(arr):
+                ok = False
+                break
+            w2 = arr[i + h]
+            if not ((w2 & 0x7F800000) == 0x72800000 and ((w2 >> 5) & 0xFFFF) == halves[h]
+                    and ((w2 >> 21) & 3) == h and (w2 & 31) == rd):
+                ok = False
+                break
+        if ok:
+            out.append(int(pcs[i]))
+    return out
+
+
+def _bl_targets(pa_bytes: bytes, elf: ELFFile, start: int, size: int) -> List[Tuple[int, int]]:
+    """列出函数内全部 bl (pc, target)。"""
+    md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
+    off = _va_to_off(elf, start)
+    out = []
+    for ins in md.disasm(pa_bytes[off:off + size], start):
+        if ins.mnemonic == "bl":
+            out.append((ins.address, int(ins.op_str.lstrip("#"), 16)))
+    return out
+
+
+def _has_hmac_pads(pa_bytes: bytes, elf: ELFFile, start: int, size: int) -> bool:
+    """函数内同时出现 mov wN,#0x36 与 mov wN,#0x5c (HMAC ipad/opad)。"""
+    md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
+    off = _va_to_off(elf, start)
+    ops = [f"{i.mnemonic} {i.op_str}" for i in md.disasm(pa_bytes[off:off + size], start)]
+    return any(o.endswith("#0x36") for o in ops if o.startswith("mov ")) and any(o.endswith("#0x5c") for o in ops if o.startswith("mov "))
+
+
+def locate_key_provider_v3(pa_path: str) -> dict:
+    """结构化定位 10704+ libpa 的取密钥函数 (等价旧版 derive_master_key 状态机入口)。"""
+    pa_bytes = open(pa_path, "rb").read()
+    with open(pa_path, "rb") as f:
+        elf = ELFFile(f)
+        funcs = eh_frame_functions(elf)
+        cands = []
+        for pc in _find_imm_builder(pa_bytes, elf, SM_C3):
+            f = function_of(funcs, pc)
+            if f:
+                cands.append(f)
+        last_err = None
+        for hf in cands:
+            # 哈希函数 -> 懒加载初始化调用(HMAC 封装) -> 封装内首个 bl = 取密钥函数
+            for _, tgt in _bl_targets(pa_bytes, elf, hf[0], hf[1]):
+                wf = function_of(funcs, tgt)
+                if not wf or not _has_hmac_pads(pa_bytes, elf, wf[0], wf[1]):
+                    continue
+                bls = _bl_targets(pa_bytes, elf, wf[0], wf[1])
+                if not bls:
+                    continue
+                kf = function_of(funcs, bls[0][1])
+                if not kf:
+                    continue
+                return {
+                    "hash_fn": hf[0],
+                    "hmac_fn": wf[0],
+                    "key_fn": kf[0],
+                    "key_fn_size": kf[1],
+                }
+            last_err = f"hash fn 0x{hf[0]:x} 内未找到 HMAC 封装/取密钥函数"
+        raise RuntimeError(f"未能在 {pa_path} 中定位取密钥函数: {last_err or '无 SplitMix64 常量引用'}")
+
+
+def derive_master_key_v3(pa_path: str, live_rw: bytes, rw_vaddr: int, key_fn: int) -> dict:
+    """把 libpa 映射进 Unicorn，装入进程里读出的运行时 .data+.bss，调用取密钥函数得到 MASTER_KEY。"""
+    pa_bytes = open(pa_path, "rb").read()
+    with open(pa_path, "rb") as f:
+        elf = ELFFile(f)
+        mu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        mu.reg_write(UC_ARM64_REG_CPACR_EL1, mu.reg_read(UC_ARM64_REG_CPACR_EL1) | (3 << 20))
+
+        segs = [s for s in elf.iter_segments() if s["p_type"] == "PT_LOAD"]
+        max_va = max((int(s["p_vaddr"]) + int(s["p_memsz"]) + 0xFFF) & ~0xFFF for s in segs)
+        mu.mem_map(0, max_va + 0x10000)
+        for s in segs:
+            va, fsz, off = int(s["p_vaddr"]), int(s["p_filesz"]), int(s["p_offset"])
+            mu.mem_write(va, pa_bytes[off:off + fsz])
+        # RELATIVE 重定位 (基址按 0 映射, 直接写 addend)
+        from elftools.elf.relocation import RelocationSection
+        rel = elf.get_section_by_name(".rela.plt")
+        plt = elf.get_section_by_name(".plt")
+        syms = list(elf.get_section_by_name(".dynsym").iter_symbols())
+        for sec in elf.iter_sections():
+            if isinstance(sec, RelocationSection) and sec.name == ".rela.dyn":
+                for r in sec.iter_relocations():
+                    if r["r_info_type"] == 1027:
+                        mu.mem_write(int(r["r_offset"]), struct.pack("<Q", int(r["r_addend"]) & 0xFFFFFFFFFFFFFFFF))
+        # 运行时 .data+.bss
+        mu.mem_write(rw_vaddr, live_rw)
+
+        STACK, TLS, HEAP, OUT, DONE = 0x40000000, 0x50000000, 0x60000000, 0x60000000, 0x70000000
+        mu.mem_map(STACK, 0x400000)
+        mu.mem_map(TLS, 0x10000)
+        mu.mem_write(TLS + 0x28, struct.pack("<Q", 0x5A5A5A5A5A5A5A5A))
+        mu.reg_write(UC_ARM64_REG_TPIDR_EL0, TLS)
+        mu.mem_map(HEAP, 0x4000000)
+        mu.mem_map(DONE, 0x1000)
+        mu.mem_write(DONE, struct.pack("<I", 0xD65F03C0))
+        heap_cur = [HEAP + 0x1000]
+
+        plt_lo, plt_hi = int(plt["sh_addr"]), int(plt["sh_addr"]) + int(plt["sh_size"])
+        names = {}
+        for i, r in enumerate(rel.iter_relocations()):
+            stub = plt_lo + 32 + 16 * i
+            names[stub] = syms[r["r_info_sym"]].name
+            mu.mem_write(int(r["r_offset"]), struct.pack("<Q", stub))
+
+        def cstr(a: int) -> bytes:
+            out = b""
+            while len(out) < 4096:
+                c = bytes(mu.mem_read(a + len(out), 1))
+                if c == b"\x00":
+                    break
+                out += c
+            return out
+
+        used = set()
+
+        def do_import(name: str) -> None:
+            x0, x1, x2 = (mu.reg_read(r) for r in (UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2))
+            used.add(name)
+            ret = 0
+            if name in ("memcpy", "memmove", "__memcpy_chk"):
+                mu.mem_write(x0, bytes(mu.mem_read(x1, x2)))
+                ret = x0
+            elif name == "memset":
+                mu.mem_write(x0, bytes([x1 & 0xFF]) * x2)
+                ret = x0
+            elif name == "strlen":
+                ret = len(cstr(x0))
+            elif name == "malloc":
+                ret = heap_cur[0]
+                heap_cur[0] += (x0 + 31) & ~15
+            elif name == "calloc":
+                ret = heap_cur[0]
+                heap_cur[0] += (x0 * x1 + 31) & ~15
+                mu.mem_write(ret, b"\x00" * (x0 * x1))
+            elif name == "free":
+                ret = 0
+            else:
+                raise RuntimeError(f"取密钥函数用到了未模拟的外部函数 {name}")
+
+        def hook_code(uc, address, size, user_data):
+            if plt_lo <= address < plt_hi:
+                do_import(names.get(address) or names[plt_lo + 32 + ((address - plt_lo - 32) // 16) * 16])
+                uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
+
+        # 只在 PLT 区挂钩, 其余指令原生执行
+        mu.hook_add(UC_HOOK_CODE, hook_code, begin=plt_lo, end=plt_hi)
+        mu.reg_write(UC_ARM64_REG_SP, STACK + 0x300000)
+        mu.reg_write(UC_ARM64_REG_LR, DONE)
+        mu.reg_write(UC_ARM64_REG_X0, OUT)
+        mu.emu_start(key_fn, DONE, count=200_000_000)
+        ok = mu.reg_read(UC_ARM64_REG_X0) & 1
+        mk = bytes(mu.mem_read(OUT, 32))
+    if not ok:
+        raise RuntimeError("取密钥函数返回失败 (运行时种子/摘要尚未就绪, 请确认游戏已进入主界面)")
+    return {"master_key": mk.hex(), "imports": sorted(used)}
+
+
+# =============================================================================
+# 2. 表文件加解密 (v3: 10704+ | v2: 1.6.91~1.6.1127 | v1: 1.6.55~1.6.61) 与 SplitMix64 text-key 哈希
+# =============================================================================
+
+MAGIC_V2 = "v2"   # 固定魔数 HMAC(MK,"check")[:4]
+MAGIC_V3 = "v3"   # 按文件名魔数 HMAC(MK,"check:"+name)[:4]  (10704+)
+
+
+def magic4_of(mk: bytes, name: Optional[str] = None) -> bytes:
+    msg = b"check" if name is None else b"check:" + name.encode("utf-8")
+    return hmac.new(mk, msg, hashlib.sha256).digest()[:4]
+
+
+def magic_mode_of(ct: bytes, iv_name: str, mk: bytes) -> Optional[str]:
+    """按文件头 4 字节判断封装版本 (v2 固定魔数 / v3 文件名魔数)。"""
+    head = ct[:4]
+    if head == magic4_of(mk, iv_name):
+        return MAGIC_V3
+    if head == magic4_of(mk):
+        return MAGIC_V2
+    return None
 
 
 def iv_for_name(mk: bytes, iv_name: str) -> bytes:
@@ -504,9 +760,9 @@ def iv_for_name(mk: bytes, iv_name: str) -> bytes:
 
 
 def decrypt_v2(ct: bytes, iv_name: str, mk: bytes) -> bytes:
-    exp_magic = magic4_of(mk)
-    if ct[:4] != exp_magic:
-        raise ValueError(f"魔数不匹配: got={ct[:4].hex()}, expected={exp_magic.hex()}")
+    mode = magic_mode_of(ct, iv_name, mk)
+    if mode is None:
+        raise ValueError(f"魔数不匹配: got={ct[:4].hex()}, expected v3={magic4_of(mk, iv_name).hex()} / v2={magic4_of(mk).hex()}")
     iv = iv_for_name(mk, iv_name)
     pt = AES.new(mk, AES.MODE_CBC, iv).decrypt(ct[4:])
     pn = pt[-1]
@@ -515,11 +771,11 @@ def decrypt_v2(ct: bytes, iv_name: str, mk: bytes) -> bytes:
     return pt[:-pn]
 
 
-def encrypt_v2(pt: bytes, iv_name: str, mk: bytes) -> bytes:
+def encrypt_v2(pt: bytes, iv_name: str, mk: bytes, mode: str = MAGIC_V3) -> bytes:
     iv = iv_for_name(mk, iv_name)
     pn = 16 - (len(pt) % 16)
     ct = AES.new(mk, AES.MODE_CBC, iv).encrypt(pt + bytes([pn]) * pn)
-    return magic4_of(mk) + ct
+    return magic4_of(mk, iv_name if mode == MAGIC_V3 else None) + ct
 
 
 def decrypt_legacy(ct: bytes) -> bytes:
@@ -674,7 +930,6 @@ def auto_discover_tables(table_dir: str, mk: bytes) -> Dict[str, Optional[str]]:
       - ui_table: 包含 TXT2 且行数 > 20,000 的主 UI 表路径
       - paged_story: paged/ 下包含 > 500 个加密 TextAsset 的剧情表路径
     """
-    exp_magic = magic4_of(mk)
     ui_path = None
     paged_path = None
 
@@ -692,7 +947,7 @@ def auto_discover_tables(table_dir: str, mk: bytes) -> Dict[str, Optional[str]]:
             for o in env.objects:
                 if o.type.name == "TextAsset":
                     nm, s = read_textasset_bytes(o)
-                    if s[:4] != exp_magic:
+                    if magic_mode_of(s, nm, mk) is None:
                         continue
                     pt = decrypt_v2(s, nm, mk)
                     _, fmt, info = parse_ui_plaintext(pt)
@@ -723,7 +978,7 @@ def auto_discover_tables(table_dir: str, mk: bytes) -> Dict[str, Optional[str]]:
                         nm, s = read_textasset_bytes(o)
                         if "Index" in nm:
                             continue
-                        if s[:4] == exp_magic:
+                        if magic_mode_of(s, nm, mk) is not None:
                             pt = decrypt_v2(s, nm, mk)
                             obj = msgpack.unpackb(decode_lz4_block_array(pt), raw=False)
                             if isinstance(obj, dict):

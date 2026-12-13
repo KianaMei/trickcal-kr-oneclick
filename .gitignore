@@ -20,3 +20,5 @@ custom_extra.tsv
 *.tmp
 .DS_Store
 Thumbs.db
+# 旧版本补丁的留档目录
+output_*/

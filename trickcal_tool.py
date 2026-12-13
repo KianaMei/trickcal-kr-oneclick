@@ -47,6 +47,10 @@ HAN_RE = re.compile(r"[\u4e00-\u9fff]")
 PHONE_KUYO_APP = "/data/user/0/org.kuyo.game/virtual/data/app/com.epidgames.trickcalrevive"
 PHONE_KUYO_FILES = "/sdcard/Android/data/org.kuyo.game/Android/data/com.epidgames.trickcalrevive/files"
 PHONE_STD_FILES = "/sdcard/Android/data/com.epidgames.trickcalrevive/files"
+GAME_PKG = "com.epidgames.trickcalrevive"
+
+# 多台设备同时连着 adb 时，用 --serial 或环境变量 ANDROID_SERIAL 指定目标
+ADB_SERIAL = os.environ.get("ANDROID_SERIAL", "").strip()
 
 
 # =============================================================================
@@ -54,26 +58,60 @@ PHONE_STD_FILES = "/sdcard/Android/data/com.epidgames.trickcalrevive/files"
 # =============================================================================
 
 def run_adb(args: List[str], check: bool = True) -> str:
-    cmd = ["adb"] + args
+    cmd = ["adb"] + (["-s", ADB_SERIAL] if ADB_SERIAL else []) + args
     p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if check and p.returncode != 0:
         raise RuntimeError(f"ADB 命令失败: {' '.join(cmd)}\nstdout: {p.stdout}\nstderr: {p.stderr}")
     return p.stdout.strip()
 
 
-def detect_phone_env() -> dict:
-    """自动检测已连接设备以及 Trickcal 安装模式（Kuyo 虚拟环境 或 系统直装）。"""
+def adb_serials() -> List[str]:
     out = run_adb(["devices"])
-    devs = [l.split()[0] for l in out.splitlines()[1:] if "\tdevice" in l]
-    if not devs:
-        raise RuntimeError("未检测到已连接的 ADB 设备，请连接手机并开启 USB 调试。")
+    return [l.split()[0] for l in out.splitlines()[1:] if "\tdevice" in l]
+
+
+def adb_is_root() -> bool:
+    return run_adb(["shell", "id -u"], check=False).strip().endswith("0")
+
+
+def adb_root_shell(script: str) -> str:
+    """以 root 执行一段 shell（本机 adb 已是 root 时直接执行，否则套 su -c）。"""
+    if adb_is_root():
+        return run_adb(["shell", script])
+    return run_adb(["shell", "su -c " + __import__("shlex").quote(script)])
+
+
+def detect_phone_env(select_serial: Optional[str] = None) -> dict:
+    """自动检测已连接设备以及 Trickcal 安装模式（Kuyo 虚拟环境 或 系统直装）。
+
+    连着多台设备时：优先 --serial / ANDROID_SERIAL 指定的那台；否则自动挑能看到游戏目录的那台。
+    """
+    global ADB_SERIAL
+    if select_serial:
+        ADB_SERIAL = select_serial
+    if not ADB_SERIAL:
+        devs = adb_serials()
+        if not devs:
+            raise RuntimeError("未检测到已连接的 ADB 设备，请连接手机并开启 USB/无线调试。")
+        if len(devs) > 1:
+            picked = None
+            for d in devs:
+                ADB_SERIAL = d
+                if run_adb(["shell", f"[ -d '{PHONE_KUYO_FILES}/Packages' ] || [ -d '{PHONE_STD_FILES}/Packages' ] && echo YES || echo NO"], check=False).strip() == "YES":
+                    picked = d
+                    break
+            ADB_SERIAL = picked or devs[0]
+            if not picked:
+                print(f"[提示] 连着 {len(devs)} 台设备，都没找到游戏目录，默认使用 {ADB_SERIAL}（可用 --serial 指定）。")
+        else:
+            ADB_SERIAL = devs[0]
 
     # 优先检查 Kuyo 路径
     kuyo_ok = run_adb(["shell", f"[ -d '{PHONE_KUYO_FILES}/Packages' ] && echo YES || echo NO"])
     if kuyo_ok == "YES":
         lib_dir = f"{PHONE_KUYO_APP}/lib/arm64"
         return {
-            "device": devs[0],
+            "device": ADB_SERIAL,
             "mode": "kuyo",
             "files_dir": PHONE_KUYO_FILES,
             "packages_dir": f"{PHONE_KUYO_FILES}/Packages",
@@ -82,10 +120,10 @@ def detect_phone_env() -> dict:
 
     std_ok = run_adb(["shell", f"[ -d '{PHONE_STD_FILES}/Packages' ] && echo YES || echo NO"])
     if std_ok == "YES":
-        apk_path = run_adb(["shell", "pm path com.epidgames.trickcalrevive | head -n 1"], check=False)
+        apk_path = run_adb(["shell", f"pm path {GAME_PKG} | head -n 1"], check=False)
         app_dir = os.path.dirname(apk_path.replace("package:", "").strip()) if "package:" in apk_path else ""
         return {
-            "device": devs[0],
+            "device": ADB_SERIAL,
             "mode": "standard",
             "files_dir": PHONE_STD_FILES,
             "packages_dir": f"{PHONE_STD_FILES}/Packages",
@@ -103,11 +141,63 @@ def md5_file(path: str) -> str:
     return h.hexdigest()
 
 
+def game_pids() -> List[str]:
+    out = run_adb(["shell", f"pidof {GAME_PKG} || true"], check=False)
+    return sorted({p.strip() for p in out.split() if p.strip()}, key=lambda s: int(s) if s.isdigit() else 0)
+
+
 def ensure_game_not_running() -> None:
-    procs = run_adb(["shell", "ps -ef | grep -i 'trickcalrevive' | grep -v grep || true"], check=False)
-    if procs.strip():
-        print("[警告] 检测到 Trickcal 正在运行，正在尝试停止进程以避免文件占用...")
-        run_adb(["shell", "am force-stop com.epidgames.trickcalrevive || true"], check=False)
+    pids = game_pids()
+    if pids:
+        print(f"[警告] 检测到 Trickcal 正在运行 (pid {','.join(pids)})，正在结束游戏进程以避免文件占用...")
+        # Kuyo 里的游戏不在系统 pm 里，am force-stop 管不到；有 root 就直接按 pid 结束（不影响 Kuyo 本身）
+        if adb_is_root():
+            adb_root_shell("for p in $(pidof com.epidgames.trickcalrevive); do kill -9 $p; done; sleep 1")
+        run_adb(["shell", f"am force-stop {GAME_PKG} || true"], check=False)
+        if game_pids():
+            raise RuntimeError("无法结束游戏进程，请手动关闭游戏后重试。")
+
+
+def read_live_libpa_rw(env: dict, libpa_name: str) -> Tuple[bytes, int, int]:
+    """从正在运行的游戏进程里只读出 libpa 的可写段(.data+.bss)。
+
+    v3 取密钥需要它：种子、摘要等只在运行时存在于 libpa 的 .bss 中。需要 root。
+    返回 (数据, 段起始 vaddr, pid)。
+    """
+    pids = game_pids()
+    if not pids:
+        raise RuntimeError("游戏没有在运行。v3 取密钥需要游戏已启动并进入主界面（种子在运行时才会生成），请先打开游戏。")
+    if not adb_is_root():
+        probe = adb_root_shell("id -u")
+        if not probe.strip().endswith("0"):
+            raise RuntimeError("需要 root 权限读取游戏进程内存（adb root 或给 adb shell 授予 su）。")
+
+    from elftools.elf.elffile import ELFFile
+    with open(os.path.join(env["_libpa_local"]), "rb") as f:
+        elf = ELFFile(f)
+        rw = [s for s in elf.iter_segments() if s["p_type"] == "PT_LOAD" and int(s["p_flags"]) & 2]
+        if not rw:
+            raise RuntimeError("libpa 没有可写段")
+        seg = rw[-1]
+        vaddr, memsz = int(seg["p_vaddr"]), int(seg["p_memsz"])
+
+    for pid in pids:
+        maps = adb_root_shell(f"cat /proc/{pid}/maps")
+        base = None
+        for line in maps.splitlines():
+            if libpa_name in line and line.split()[2] == "00000000":
+                base = int(line.split("-", 1)[0], 16)
+                break
+        if base is None:
+            continue
+        off = base + vaddr
+        b64 = adb_root_shell(f"dd if=/proc/{pid}/mem bs=4096 iflag=skip_bytes,count_bytes skip={off} count={memsz} 2>/dev/null | base64")
+        import base64 as _b64
+        blob = _b64.b64decode("".join(b64.split()))
+        if len(blob) != memsz:
+            raise RuntimeError(f"读取进程 {pid} 的 libpa 数据段不完整: {len(blob)}/{memsz}")
+        return blob, vaddr, int(pid)
+    raise RuntimeError(f"在游戏进程 {pids} 的内存映射里没有找到 {libpa_name}（游戏可能还没加载完）。")
 
 
 def adb_push_with_perms(local_path: str, remote_path: str) -> str:
@@ -213,43 +303,156 @@ def load_tsv_overrides(tsv_paths: List[str]) -> Tuple[Dict[str, str], Dict[str, 
 # 核心子命令实现
 # =============================================================================
 
-def cmd_extract_key(args) -> dict:
-    il2cpp = args.il2cpp
-    libpa = args.libpa
+def _q_export_count(libpa_path: str) -> int:
+    from elftools.elf.elffile import ELFFile
+    with open(libpa_path, "rb") as f:
+        elf = ELFFile(f)
+        ds = elf.get_section_by_name(".dynsym")
+        return sum(1 for s in ds.iter_symbols()
+                   if s["st_shndx"] != "SHN_UNDEF" and s.name and re.fullmatch(r"q[0-9a-f]{16}", s.name))
 
-    if not il2cpp:
-        env = detect_phone_env()
-        os.makedirs(WORK_PULL_DIR, exist_ok=True)
+
+def _pull_libpa_candidates(env: dict) -> str:
+    """从手机 lib/arm64 拉取所有小体积 .so（加密库只有几百 KB），返回识别出的 libpa 路径。"""
+    os.makedirs(WORK_PULL_DIR, exist_ok=True)
+    lib_pull_dir = os.path.join(WORK_PULL_DIR, "libs")
+    os.makedirs(lib_pull_dir, exist_ok=True)
+    for stale in os.listdir(lib_pull_dir):  # 清掉上次版本残留，避免误识别旧库
+        if stale.endswith(".so"):
+            os.remove(os.path.join(lib_pull_dir, stale))
+    listing = run_adb(["shell", f"cd '{env['lib_dir']}' && for f in *.so; do [ -f \"$f\" ] && stat -c '%s %n' \"$f\"; done"], check=False)
+    for line in listing.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        size, fn = int(parts[0]), parts[1].strip()
+        if fn in ("libil2cpp.so", "libunity.so", "libmain.so") or size > 8_000_000:
+            continue
+        if not re.match(r"lib[a-z]{1,4}[0-9a-f]{8,32}\.so$", fn):
+            continue
+        run_adb(["pull", f"{env['lib_dir']}/{fn}", os.path.join(lib_pull_dir, fn)])
+    libpa = tc.find_libpa_in_dir(lib_pull_dir)
+    if not libpa:
+        raise RuntimeError("未能在手机 lib/arm64 目录自动识别到加密原生库 (libpa*.so)")
+    return libpa
+
+
+def _verify_key_with_phone_table(env: dict, mk: bytes) -> dict:
+    """拉一个手机上的真实表文件，校验魔数并做一次解密回环。"""
+    biggest = run_adb(["shell", f"ls -S '{env['packages_dir']}/table'/*.client 2>/dev/null | head -n 1"], check=False)
+    if not biggest.strip():
+        return {"verified": False, "reason": "手机 table 目录下没有 .client 文件"}
+    tmp = os.path.join(WORK_PULL_DIR, "_verify_" + os.path.basename(biggest.strip()))
+    run_adb(["pull", biggest.strip(), tmp])
+    envu = UnityPy.load(tmp)
+    for o in envu.objects:
+        if o.type.name != "TextAsset":
+            continue
+        nm, s = tc.read_textasset_bytes(o)
+        mode = tc.magic_mode_of(s, nm, mk)
+        if mode is None:
+            continue
+        pt = tc.decrypt_v2(s, nm, mk)
+        return {"verified": True, "file": os.path.basename(tmp), "asset": nm, "magic_mode": mode, "plaintext_bytes": len(pt)}
+    return {"verified": False, "reason": f"{os.path.basename(tmp)} 里没有能匹配该密钥的 TextAsset"}
+
+
+def cmd_extract_key(args) -> dict:
+    il2cpp = getattr(args, "il2cpp", None)
+    libpa = getattr(args, "libpa", None)
+    live_rw_path = getattr(args, "live_rw", None)
+
+    # ---- 方式 A：显式给出 libil2cpp.so + libpa*.so 且没有运行时数据 -> 旧版静态逆向 (1.6.91 ~ 1.6.1127)
+    if il2cpp and libpa and not live_rw_path:
+        print(f"[逆向] 正在分析 {os.path.basename(il2cpp)} + {os.path.basename(libpa)} (静态 v2) ...")
+        info = tc.derive_master_key_v2(il2cpp, libpa)
+        info["method"] = "v2-static-emu"
+        info["magic_mode"] = tc.MAGIC_V2
+        _save_key_cache(info)
+        return info
+
+    # ---- 方式 B：自动 (默认)。从手机拉 libpa，判断架构后选 v3(运行时数据+仿真) 或回退 v2
+    env = None
+    if not libpa:
+        env = detect_phone_env(getattr(args, "serial", None))
+        print(f"[ADB] 设备 {env['device']} ({env['mode']} 模式)，正在拉取原生库 ...")
+        libpa = _pull_libpa_candidates(env)
+    print(f"[逆向] 加密库: {os.path.basename(libpa)} (q 导出 {_q_export_count(libpa)} 个)")
+
+    if _q_export_count(libpa) >= 6 and not live_rw_path:
+        # 旧架构：6 槽位 vtable，走原来的静态链路
+        if env is None:
+            env = detect_phone_env(getattr(args, "serial", None))
         il2cpp = os.path.join(WORK_PULL_DIR, "libil2cpp.so")
         print(f"[ADB] 正在从手机拉取 libil2cpp.so ({env['lib_dir']}) ...")
         run_adb(["pull", f"{env['lib_dir']}/libil2cpp.so", il2cpp])
-        # 拉取全部疑似 libpa*.so
-        ls_out = run_adb(["shell", f"ls '{env['lib_dir']}'"])
-        lib_pull_dir = os.path.join(WORK_PULL_DIR, "libs")
-        os.makedirs(lib_pull_dir, exist_ok=True)
-        for fn in ls_out.splitlines():
-            fn = fn.strip()
-            if re.fullmatch(r"lib[a-z]{1,4}[0-9a-f]{12,24}\.so", fn):
-                run_adb(["pull", f"{env['lib_dir']}/{fn}", os.path.join(lib_pull_dir, fn)])
-        libpa = tc.find_libpa_in_dir(lib_pull_dir)
-        if not libpa:
-            raise RuntimeError("未能在手机 lib/arm64 目录自动识别到加密原生库 (libpa*.so)")
-    elif not libpa:
-        libpa = tc.find_libpa_in_dir(os.path.dirname(os.path.abspath(il2cpp)))
-        if not libpa:
-            raise RuntimeError("请通过 --libpa 指定加密库路径，或确保它与 libil2cpp.so 在同一目录")
+        print(f"[逆向] 正在分析 {os.path.basename(il2cpp)} + {os.path.basename(libpa)} ...")
+        info = tc.derive_master_key_v2(il2cpp, libpa)
+        info["method"] = "v2-static-emu"
+        info["magic_mode"] = tc.MAGIC_V2
+        _save_key_cache(info)
+        return info
 
-    print(f"[逆向] 正在分析 {os.path.basename(il2cpp)} + {os.path.basename(libpa)} ...")
-    info = tc.derive_master_key_v2(il2cpp, libpa)
+    # ---- 新架构 (10704+)：v3
+    loc = tc.locate_key_provider_v3(libpa)
+    print(f"[逆向] 已定位: 文本键哈希 0x{loc['hash_fn']:x} -> HMAC 封装 0x{loc['hmac_fn']:x} -> 取密钥函数 0x{loc['key_fn']:x}")
+
+    if live_rw_path:
+        from elftools.elf.elffile import ELFFile
+        with open(libpa, "rb") as f:
+            elf = ELFFile(f)
+            seg = [s for s in elf.iter_segments() if s["p_type"] == "PT_LOAD" and int(s["p_flags"]) & 2][-1]
+        live_rw, rw_vaddr, pid = open(live_rw_path, "rb").read(), int(seg["p_vaddr"]), 0
+        print(f"[运行时] 使用已保存的进程数据 {live_rw_path} ({len(live_rw)} 字节)")
+    else:
+        if env is None:
+            env = detect_phone_env(getattr(args, "serial", None))
+        env["_libpa_local"] = libpa
+        pids = game_pids()
+        print(f"[ADB] 游戏进程 {','.join(pids) or '未运行'}，正在只读读取 libpa 运行时数据段 ...")
+        live_rw, rw_vaddr, pid = read_live_libpa_rw(env, os.path.basename(libpa))
+        dump = os.path.join(WORK_PULL_DIR, "live_rw.bin")
+        with open(dump, "wb") as f:
+            f.write(live_rw)
+        print(f"[运行时] 已读取 {len(live_rw):,} 字节 (pid {pid}, 段 vaddr 0x{rw_vaddr:x}) -> {dump}")
+
+    info = tc.derive_master_key_v3(libpa, live_rw, rw_vaddr, loc["key_fn"])
+    info.update({
+        "method": "v3-live-emu",
+        "magic_mode": tc.MAGIC_V3,
+        "libpa_name": os.path.basename(libpa),
+        "libpa_md5": md5_file(libpa),
+        "hash_fn": f"0x{loc['hash_fn']:x}",
+        "hmac_fn": f"0x{loc['hmac_fn']:x}",
+        "key_fn": f"0x{loc['key_fn']:x}",
+        "rw_vaddr": rw_vaddr,
+        "pid": pid,
+    })
+    mk = bytes.fromhex(info["master_key"])
+    text_key = __import__("hmac").new(mk, b"text-key", hashlib.sha256).digest()[:16].hex()
+    info["text_key_k0k1"] = text_key
+
+    if env is None and not live_rw_path:
+        env = detect_phone_env(getattr(args, "serial", None))
+    if env is not None:
+        v = _verify_key_with_phone_table(env, mk)
+        info["verify"] = v
+        if not v.get("verified"):
+            raise RuntimeError(f"密钥未能通过真实表文件校验: {v}")
+        print(f"[校验] 用手机上的 {v['file']} / {v['asset']} 验证通过 (魔数 {v['magic_mode']}, 解出 {v['plaintext_bytes']:,} 字节)")
+
+    _save_key_cache(info)
+    print(f"  MASTER_KEY: {info['master_key']}")
+    print(f"  魔数规则  : {info['magic_mode']}")
+    print(f"  提取方式  : {info['method']}")
+    print(f"  已缓存到  : {KEY_CACHE}")
+    return info
+
+
+def _save_key_cache(info: dict) -> None:
     os.makedirs(os.path.dirname(KEY_CACHE), exist_ok=True)
     with open(KEY_CACHE, "w", encoding="utf-8") as f:
         json.dump(info, f, indent=2, ensure_ascii=False)
-    print(f"  Build-ID  : {info['build_id']}")
-    print(f"  Seed32    : {info['seed32']}")
-    print(f"  MASTER_KEY: {info['master_key']}")
-    print(f"  Magic4    : {info['magic4']}")
-    print(f"  已缓存到  : {KEY_CACHE}")
-    return info
 
 
 def _resolve_mk(key_arg: Optional[str]) -> bytes:
@@ -393,6 +596,7 @@ def rebuild_ui_bundle(
     d = ta_obj.read()
     nm = d.m_Name
     raw_s = d.m_Script.encode("utf-8", "surrogateescape") if isinstance(d.m_Script, str) else d.m_Script
+    magic_mode = tc.magic_mode_of(raw_s, nm, mk)  # 跟随原版封装: v2 固定魔数 / v3 文件名魔数
     pt = tc.decrypt_v2(raw_s, nm, mk)
     prefix, fmt, info = tc.parse_ui_plaintext(pt)
     if fmt != "TXT2":
@@ -451,7 +655,7 @@ def rebuild_ui_bundle(
                 unchanged_no_kr += 1
 
     new_pt = tc.build_ui_plaintext_txt2(prefix, info["ver"], hashes, new_vals)
-    new_ct = tc.encrypt_v2(new_pt, nm, mk)
+    new_ct = tc.encrypt_v2(new_pt, nm, mk, magic_mode)
     d.m_Script = new_ct.decode("utf-8", "surrogateescape")
     d.save()
 
@@ -506,6 +710,7 @@ def rebuild_paged_bundle(
             continue
         pages_total += 1
         raw_s = d.m_Script.encode("utf-8", "surrogateescape") if isinstance(d.m_Script, str) else d.m_Script
+        magic_mode = tc.magic_mode_of(raw_s, nm, mk)
         pt = tc.decrypt_v2(raw_s, nm, mk)
         page_dict = msgpack.unpackb(tc.decode_lz4_block_array(pt), raw=False)
         if not isinstance(page_dict, dict):
@@ -548,7 +753,7 @@ def rebuild_paged_bundle(
             pages_modified += 1
             inner = msgpack.packb(new_dict, use_bin_type=True)
             new_pt = tc.encode_lz4_block_array(inner, chunk_size=65536)
-            new_ct = tc.encrypt_v2(new_pt, nm, mk)
+            new_ct = tc.encrypt_v2(new_pt, nm, mk, magic_mode)
             d.m_Script = new_ct.decode("utf-8", "surrogateescape")
             d.save()
 
@@ -722,7 +927,7 @@ def cmd_install(args) -> None:
     if not os.path.isdir(pkg_dir):
         raise RuntimeError(f"补丁 Packages 目录不存在: {pkg_dir}")
 
-    env = detect_phone_env()
+    env = detect_phone_env(getattr(args, "serial", None))
     print(f"[ADB] 已连接设备 {env['device']} ({env['mode']} 模式) -> {env['packages_dir']}")
     ensure_game_not_running()
 
@@ -772,40 +977,29 @@ def cmd_restore(args) -> None:
             raise RuntimeError("未找到历史备份记录，请用 --backup 指定备份目录。")
         bk_dir = open(latest_txt, "r", encoding="utf-8").read().strip()
     pkg_dir = os.path.join(bk_dir, "Packages") if os.path.isdir(os.path.join(bk_dir, "Packages")) else bk_dir
-    ns = argparse.Namespace(packages=pkg_dir, no_backup=True)
+    ns = argparse.Namespace(packages=pkg_dir, no_backup=True, serial=getattr(args, "serial", None))
     print(f"[还原] 使用备份目录: {pkg_dir}")
     cmd_install(ns)
 
 
 def cmd_auto_update(args) -> None:
-    """游戏更新后全自动：拉取手机新版二进制与大表 -> 逆向密钥 -> 自动找表 -> 重建 -> 自检 -> (可选)安装。"""
-    env = detect_phone_env()
+    """游戏更新后全自动：拉取手机新版原生库 -> 逆向密钥 -> 拉取全部表 -> 自动找表 -> 重建 -> 自检 -> (可选)安装。
+
+    v3 取密钥要求游戏正在运行(已进主界面)；安装前会自动结束游戏进程。
+    """
+    env = detect_phone_env(getattr(args, "serial", None))
     print(f"=== Trickcal 全自动更新流水线 | 设备: {env['device']} ({env['mode']}) ===")
 
-    # Step 1: 拉取二进制并提取新密钥
-    key_info = cmd_extract_key(argparse.Namespace(il2cpp=None, libpa=None))
-    mk = bytes.fromhex(key_info["master_key"])
+    # Step 1: 拉取原生库并提取新密钥
+    key_info = cmd_extract_key(argparse.Namespace(il2cpp=None, libpa=None, live_rw=None, serial=getattr(args, "serial", None)))
 
-    # Step 2: 从手机拉取 candidate 大表（table/*.client > 500KB 及 table/paged/* > 2MB）
+    # Step 2: 从手机拉取整个 table 目录（文件名每次更新都会换，不再按体积猜）
     pull_tbl = os.path.join(WORK_PULL_DIR, "orig_table")
     if os.path.exists(pull_tbl):
         shutil.rmtree(pull_tbl)
-    os.makedirs(os.path.join(pull_tbl, "paged"), exist_ok=True)
-
-    print("[ADB] 正在扫描并拉取手机端候选大表...")
-    tbl_list = run_adb([
-        "shell",
-        f"find '{env['packages_dir']}/table' -maxdepth 1 -type f -name '*.client' -size +500k 2>/dev/null || true",
-    ])
-    for rp in [l.strip() for l in tbl_list.splitlines() if l.strip()]:
-        run_adb(["pull", rp, os.path.join(pull_tbl, os.path.basename(rp))])
-
-    pg_list = run_adb([
-        "shell",
-        f"find '{env['packages_dir']}/table/paged' -maxdepth 1 -type f -size +2000k 2>/dev/null || true",
-    ])
-    for rp in [l.strip() for l in pg_list.splitlines() if l.strip()]:
-        run_adb(["pull", rp, os.path.join(pull_tbl, "paged", os.path.basename(rp))])
+    os.makedirs(WORK_PULL_DIR, exist_ok=True)
+    print(f"[ADB] 正在拉取 {env['packages_dir']}/table (约 60MB) ...")
+    run_adb(["pull", f"{env['packages_dir']}/table", pull_tbl])
 
     # Step 3: 构建并全量自检
     out_dir = args.out or OUTPUT_DIR
@@ -820,7 +1014,7 @@ def cmd_auto_update(args) -> None:
 
     # Step 4: 按需自动安装
     if args.install:
-        cmd_install(argparse.Namespace(packages=os.path.join(out_dir, "Packages"), no_backup=False))
+        cmd_install(argparse.Namespace(packages=os.path.join(out_dir, "Packages"), no_backup=False, serial=getattr(args, "serial", None)))
 
 
 def main() -> None:
@@ -833,11 +1027,14 @@ def main() -> None:
     p_au.add_argument("--fonts", default=os.path.join(TOOL_DIR, "fonts"), help="中文字体目录")
     p_au.add_argument("--out", default=OUTPUT_DIR, help="输出目录")
     p_au.add_argument("--install", action="store_true", help="构建自检通过后直接推送安装到手机")
+    p_au.add_argument("--serial", help="多台设备时指定 adb 序列号 (也可用环境变量 ANDROID_SERIAL)")
     p_au.set_defaults(func=cmd_auto_update)
 
-    p_ek = sub.add_parser("extract-key", help="提取 1.6.91+ MASTER_KEY")
-    p_ek.add_argument("--il2cpp", help="本地 libil2cpp.so 路径（不填则自动从手机拉取）")
-    p_ek.add_argument("--libpa", help="本地 libpa*.so 路径（不填则自动查找）")
+    p_ek = sub.add_parser("extract-key", help="提取 MASTER_KEY (自动选 v3 运行时仿真 / 旧版 v2 静态逆向)")
+    p_ek.add_argument("--il2cpp", help="本地 libil2cpp.so 路径（与 --libpa 同时给出时走旧版静态逆向）")
+    p_ek.add_argument("--libpa", help="本地 libpa*.so 路径（不填则自动从手机拉取并识别）")
+    p_ek.add_argument("--live-rw", help="已保存的进程运行时数据段 (work_pull/live_rw.bin)，配合 --libpa 离线复现")
+    p_ek.add_argument("--serial", help="多台设备时指定 adb 序列号")
     p_ek.set_defaults(func=cmd_extract_key)
 
     p_tm = sub.add_parser("export-tm", help="从已有汉化包提取/合并翻译记忆库")
@@ -868,10 +1065,12 @@ def main() -> None:
     p_in = sub.add_parser("install", help="自动备份手机原文件并安装补丁 Packages 目录")
     p_in.add_argument("--packages", required=True, help="待安装的 Packages 目录")
     p_in.add_argument("--no-backup", action="store_true", help="跳过备份")
+    p_in.add_argument("--serial", help="多台设备时指定 adb 序列号")
     p_in.set_defaults(func=cmd_install)
 
     p_rs = sub.add_parser("restore", help="从备份一键还原手机原版文件")
     p_rs.add_argument("--backup", help="指定备份目录（默认读取最近一次备份）")
+    p_rs.add_argument("--serial", help="多台设备时指定 adb 序列号")
     p_rs.set_defaults(func=cmd_restore)
 
     args = p.parse_args()
