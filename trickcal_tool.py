@@ -14,6 +14,7 @@ trickcal_tool.py — Trickcal: Revive (韩服) 一键汉化更新、密钥提取
 """
 
 import argparse
+import collections
 import datetime
 import gzip
 import hashlib
@@ -591,6 +592,47 @@ def match_newline_style(orig: str, cn: str) -> str:
     return cn
 
 
+# 名字对照表：名字、地名、称谓一律用社区作者（如日然人）的译法。根目录那份是正本，工具目录里的是副本。
+GLOSSARY_FILES = [
+    os.path.join(os.path.dirname(TOOL_DIR), "名字对照表.tsv"),
+    os.path.join(TOOL_DIR, "names", "名字对照表.tsv"),
+]
+_GLOSSARY = None
+
+
+def load_glossary() -> list:
+    """返回 [(韩文, 中文, 类别), ...]；没有对照表时返回空列表。"""
+    global _GLOSSARY
+    if _GLOSSARY is None:
+        _GLOSSARY = []
+        for p in GLOSSARY_FILES:
+            if os.path.isfile(p):
+                with open(p, "r", encoding="utf-8-sig") as f:
+                    for line in f.read().split("\n")[1:]:
+                        c = line.rstrip("\r").split("\t")
+                        if len(c) >= 5 and c[0].strip() and c[1].strip():
+                            _GLOSSARY.append((c[0].strip(), c[1].strip(), c[4].strip()))
+                break
+    return _GLOSSARY
+
+
+def names_missing(kr: str, cn: str) -> list:
+    """原句里出现的角色名/地名，译文里却没有用对照表里的写法 -> 返回这些名字（韩文, 中文）。"""
+    out = []
+    for name, std, cat in load_glossary():
+        if cat not in ("角色", "地名/组织") or std in cn:
+            continue
+        m = re.search(r"(?<![가-힣])" + re.escape(name), kr)
+        if not m:
+            continue
+        # 与普通词同形的名字：后面接的是动词词尾时不算人名（나타나다「出现」、오르다「上升」、마리「只/头」）
+        tail = kr[m.end(): m.end() + 2]
+        if (name == "나타" and tail and tail[0] in "내나났니") or (name == "오르" and tail.startswith("르")):
+            continue
+        out.append((name, std))
+    return out
+
+
 def rebuild_ui_bundle(
     orig_ui_path: str,
     out_ui_path: str,
@@ -637,6 +679,7 @@ def rebuild_ui_bundle(
     untrans_rows: List[Tuple[str, str]] = []
 
     hit_key = hit_kr = unchanged_no_kr = miss_kr = 0
+    name_dev = collections.Counter()
     for h, orig in zip(hashes, orig_vals):
         # 优先级：1) 补充译文(按哈希/键/原文)  2) 原文精确命中(1127最新高质译文)  3) 明文键重哈希命中
         h_key = f"0x{h:016x}"
@@ -658,7 +701,10 @@ def rebuild_ui_bundle(
             hit_key += 1
 
         if cn is not None:
-            new_vals.append(match_newline_style(orig, cn))
+            val = match_newline_style(orig, cn)
+            new_vals.append(val)
+            for missing in names_missing(orig, val):
+                name_dev[missing] += 1
         else:
             new_vals.append(orig)
             if KOR_RE.search(orig):
@@ -693,6 +739,8 @@ def rebuild_ui_bundle(
         "hit_key": hit_key,
         "non_kr": unchanged_no_kr,
         "untranslated_kr": miss_kr,
+        "name_deviations": sum(name_dev.values()),
+        "name_dev_top": [f"{k[0]}→{k[1]}×{v}" for k, v in name_dev.most_common(6)],
         "size": len(saved),
     }
 
@@ -712,6 +760,7 @@ def rebuild_paged_bundle(
     story_by_kr = tm["story_by_kr"]
 
     pages_total = pages_modified = 0
+    name_dev = collections.Counter()
     rows_total = hit_key = hit_kr = non_kr = miss_kr = 0
     untrans_rows: List[Tuple[str, str]] = []
 
@@ -752,7 +801,10 @@ def rebuild_paged_bundle(
                 hit_kr += 1
 
             if cn is not None:
-                new_dict[k] = match_newline_style(orig, cn)
+                val = match_newline_style(orig, cn)
+                new_dict[k] = val
+                for missing in names_missing(orig, val):
+                    name_dev[missing] += 1
                 if cn != orig:
                     changed = True
             else:
@@ -793,6 +845,8 @@ def rebuild_paged_bundle(
         "hit_kr": hit_kr,
         "non_kr": non_kr,
         "untranslated_kr": miss_kr,
+        "name_deviations": sum(name_dev.values()),
+        "name_dev_top": [f"{k[0]}→{k[1]}×{v}" for k, v in name_dev.most_common(6)],
         "size": len(saved),
     }
 
