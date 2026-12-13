@@ -577,6 +577,20 @@ def cmd_export_tm(args) -> None:
     print(f"[完成] 翻译记忆库已保存至 {args.tm} -> {tm['meta']}")
 
 
+def match_newline_style(orig: str, cn: str) -> str:
+    """让译文的换行写法与原版同一行保持一致。
+
+    原版表里有的行用字面量 `\\n`（反斜杠 + n 两个字符），有的行用真正的换行符；
+    补充 TSV 里的 `\\n` 会被统一还原成真正的换行符，这里按原版的写法再换回去。
+    """
+    lit, real = "\\n" in orig, "\n" in orig
+    if lit and not real:
+        return cn.replace("\r\n", "\n").replace("\n", "\\n")
+    if real and not lit:
+        return cn.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\r", "\r")
+    return cn
+
+
 def rebuild_ui_bundle(
     orig_ui_path: str,
     out_ui_path: str,
@@ -644,7 +658,7 @@ def rebuild_ui_bundle(
             hit_key += 1
 
         if cn is not None:
-            new_vals.append(cn)
+            new_vals.append(match_newline_style(orig, cn))
         else:
             new_vals.append(orig)
             if KOR_RE.search(orig):
@@ -738,7 +752,7 @@ def rebuild_paged_bundle(
                 hit_kr += 1
 
             if cn is not None:
-                new_dict[k] = cn
+                new_dict[k] = match_newline_style(orig, cn)
                 if cn != orig:
                     changed = True
             else:

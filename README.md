@@ -64,7 +64,7 @@ Trickcal_OneClick/
 ├── fonts/                # 最新 4K 中文字体（one mobile pop + systemfont）
 ├── requirements.txt      # Python 依赖清单 (pip install -r requirements.txt)
 ├── tm/
-│   └── master_tm.json.gz # 压缩持久化翻译记忆库（已预置 1127 版 + 1011 补全，共 31 万+ 译文）
+│   └── master_tm.json.gz # 压缩持久化翻译记忆库（已预置 1127 版 + 1011 补全，共 31 万+ 译文；10704 新增的 3,525 行已于 2026-12-13 并入）
 ├── cache/
 │   └── latest_key.json   # 最近一次提取的新版 MASTER_KEY 缓存
 ├── backups/              # 安装前自动备份的手机原版文件（支持一键还原）
