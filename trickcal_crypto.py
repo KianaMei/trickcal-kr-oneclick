@@ -601,6 +601,17 @@ def _has_hmac_pads(pa_bytes: bytes, elf: ELFFile, start: int, size: int) -> bool
     return any(o.endswith("#0x36") for o in ops if o.startswith("mov ")) and any(o.endswith("#0x5c") for o in ops if o.startswith("mov "))
 
 
+def _uses_hmac_pads(pa_bytes: bytes, elf: ELFFile, funcs: List[Tuple[int, int]], start: int, size: int) -> bool:
+    """函数本身或直接调用的子函数内出现 HMAC ipad(0x36)/opad(0x5c)。"""
+    if _has_hmac_pads(pa_bytes, elf, start, size):
+        return True
+    for _, sub_tgt in _bl_targets(pa_bytes, elf, start, size):
+        sf = function_of(funcs, sub_tgt)
+        if sf and _has_hmac_pads(pa_bytes, elf, sf[0], sf[1]):
+            return True
+    return False
+
+
 def locate_key_provider_v3(pa_path: str) -> dict:
     """结构化定位 10704+ libpa 的取密钥函数 (等价旧版 derive_master_key 状态机入口)。"""
     pa_bytes = open(pa_path, "rb").read()
@@ -617,7 +628,7 @@ def locate_key_provider_v3(pa_path: str) -> dict:
             # 哈希函数 -> 懒加载初始化调用(HMAC 封装) -> 封装内首个 bl = 取密钥函数
             for _, tgt in _bl_targets(pa_bytes, elf, hf[0], hf[1]):
                 wf = function_of(funcs, tgt)
-                if not wf or not _has_hmac_pads(pa_bytes, elf, wf[0], wf[1]):
+                if not wf or not _uses_hmac_pads(pa_bytes, elf, funcs, wf[0], wf[1]):
                     continue
                 bls = _bl_targets(pa_bytes, elf, wf[0], wf[1])
                 if not bls:
