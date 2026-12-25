@@ -46,10 +46,13 @@ Pass `--serial <device_id>` or set `ANDROID_SERIAL` when multiple ADB devices ar
    ```powershell
    python trickcal_tool.py export-tm --tsv custom_extra_<YYYYMMDD>.tsv
    ```
+   Note: `export-tm --tsv` skips 64-bit `0x...` hash keys (those UI lines persist in TM via `ui_by_kr`/`story_by_kr`) and uses `.setdefault()` for `by_kr` so existing author translations are not overwritten; named keys (`story_by_key` / `ui_by_key`) do overwrite.
 
 ## 3. Rebase TM from Community Patch & Update Glossary
 
-1. **Check hardcoded filenames first**: `tools/build_glossary.py` and `tools/rebase_tm.py` currently hardcode 10704 table names (`f3480ad8d009da8fa.client` / `paged/t3c64b81c5973313d`) in `load()`. Update `load()` to use `tc.auto_discover_tables()` (or the new patch's filenames) before running on newer game versions.
+1. **Pre-flight fixes required in `tools/`**:
+   - **Path resolution bug**: `tools/build_glossary.py`, `tools/finalize_glossary.py`, and `tools/rebase_tm.py` compute `ROOT = dirname(dirname(__file__))` and `TOOL = os.path.join(ROOT, "Trickcal_OneClick")` (which resolves to non-existent `Trickcal_OneClick\Trickcal_OneClick`). Fix `TOOL = os.path.dirname(HERE)` and `ROOT = os.path.dirname(TOOL)` before running.
+   - **Hardcoded filenames**: `tools/build_glossary.py` and `tools/rebase_tm.py` hardcode 10704 table names (`f3480ad8d009da8fa.client` / `paged/t3c64b81c5973313d`) in `load()`. Update `load()` to use `tc.auto_discover_tables()` (or the new patch's filenames) before running on newer game versions.
 2. Rebase TM onto a new `如日然人` patch:
    ```powershell
    python tools/rebase_tm.py "<patch_dir>\Packages"
@@ -72,8 +75,11 @@ Pass `--serial <device_id>` or set `ANDROID_SERIAL` when multiple ADB devices ar
 
 ## 5. Debugging `libpa*.so` / v3 Key Derivation Failures
 
-When a game update breaks `extract-key` (can replay offline using saved `work_pull/libs/libpa*.so` and `work_pull/live_rw.bin` via `python trickcal_tool.py extract-key --libpa <so> --live-rw work_pull/live_rw.bin`):
+When a game update breaks `extract-key` (can replay offline using saved `work_pull/libs/lib*.so` and `work_pull/live_rw.bin` via `python trickcal_tool.py extract-key --libpa <so> --live-rw work_pull/live_rw.bin`):
 
+0. **Library not detected (`_pull_libpa_candidates` / `find_libpa_in_dir`)**:
+   - `_pull_libpa_candidates()` only pulls `.so` files `<= 8 MB` matching `^lib[a-z]{1,4}[0-9a-f]{8,32}\.so$` (e.g., `libpfc466105ae5e4c3e.so`). Check device `lib/arm64` if the naming scheme or file size changed.
+   - `find_libpa_in_dir()` requires at least one `q[0-9a-f]{16}` `.dynsym` export AND ARMv8 hardware AES instructions (`(word & 0xFFFFFC00) == 0x4E285800`).
 1. **Key provider not found (`locate_key_provider_v3`)**:
    - Check if `SM_C3` (`0x94D049BB133111EB`) is loaded via literal pool / `.rodata` instead of `movz+movk`.
    - Check call depth between `hash_fn` -> `hmac_fn` -> `0x36`/`0x5c` pads (`_uses_hmac_pads` currently checks depth 0 and depth 1; extend if further outlined).

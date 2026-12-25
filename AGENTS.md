@@ -34,7 +34,8 @@ Git remote: `origin` -> `https://github.com/KianaMei/trickcal-kr-oneclick.git` (
 ## Core Architecture & Key Mechanisms
 
 ### 1. Dynamic Key Derivation (`trickcal_crypto.py`)
-- **v3 (Ver 10704+, default when `libpa*.so` has <6 `q[0-9a-f]{16}` exports)**:
+- **v3 (Ver 10704+, default when native crypto `.so` has <6 `q[0-9a-f]{16}` exports)**:
+  - Library discovery: `_pull_libpa_candidates()` clears stale `work_pull/libs/*.so` and pulls `.so` files `<= 8 MB` matching `^lib[a-z]{1,4}[0-9a-f]{8,32}\.so$` (prefix is not always `libpa`, e.g., `libpfc466105ae5e4c3e.so`); `find_libpa_in_dir()` verifies both `q[0-9a-f]{16}` `.dynsym` exports and ARMv8 hardware AES instructions (`(word & 0xFFFFFC00) == 0x4E285800`).
   - `libpa*.so` exports only 1 `q[16hex]` (returns 33-slot permuted vtable) + `JNI_OnLoad`; `seed32` is fed in 4x8B chunks into `.bss` at runtime.
   - `locate_key_provider_v3()` parses `.eh_frame_hdr` function bounds, scans `.text` for `movz+movk` building SplitMix64 constant `0x94D049BB133111EB` (`SM_C3`) to find `hash_fn`, finds its callee `hmac_fn` whose body or 1-level `bl` callee (`_uses_hmac_pads`) contains HMAC `ipad(0x36)` & `opad(0x5c)`, and takes `hmac_fn`'s first `bl` target as `key_fn`.
   - `read_live_libpa_rw()` (in `trickcal_tool.py`) reads the last writable `PT_LOAD` segment (`.data+.bss`) from `/proc/<pid>/mem` via root `dd | base64`.
@@ -64,24 +65,26 @@ Git remote: `origin` -> `https://github.com/KianaMei/trickcal-kr-oneclick.git` (
 ## Strict Invariants & Constraints
 
 1. **UnityFS Preservation**: Always save modified bundles with `env.file.save(packer="original")` to preserve `UnityFS v8` / `6000.3.13f1` / `flags=0x243`. **Never** use `packer="lz4"` (corrupts flags to `0xc2`). `audit_packages()` fails if `flags != 0x243` or any page errors.
-2. **No Hardcoded Offsets, Keys, or Table Filenames**: Every update rotates `MASTER_KEY`, `libpa*.so` name/addresses, and obfuscated table filenames. Keep `trickcal_crypto.py` / `trickcal_tool.py` fully dynamic.
-   - **Known script caveat**: `tools/build_glossary.py` and `tools/rebase_tm.py` currently hardcode 10704 filenames (`f3480ad8d009da8fa.client` / `paged/t3c64b81c5973313d`) in `load()`. Replace with `tc.auto_discover_tables()` or updated filenames before running against post-10704 patches.
+2. **No Hardcoded Offsets, Keys, or Table Filenames**: Every update rotates `MASTER_KEY`, native crypto `.so` name/addresses, and obfuscated table filenames. Keep `trickcal_crypto.py` / `trickcal_tool.py` fully dynamic.
+   - **Known `tools/` script caveats**:
+     - `tools/build_glossary.py`, `tools/finalize_glossary.py`, and `tools/rebase_tm.py` compute `ROOT = dirname(dirname(__file__))` and `TOOL = os.path.join(ROOT, "Trickcal_OneClick")` (leftover from when they lived in the parent directory), which resolves `TOOL` to non-existent `Trickcal_OneClick\Trickcal_OneClick`. Fix `TOOL = os.path.dirname(HERE)` / `ROOT = os.path.dirname(TOOL)` before running them.
+     - `tools/build_glossary.py` and `tools/rebase_tm.py` also hardcode 10704 filenames (`f3480ad8d009da8fa.client` / `paged/t3c64b81c5973313d`) in `load()`. Replace with `tc.auto_discover_tables()` or updated filenames before running against post-10704 patches.
 3. **v3 Runtime Prerequisite**: `extract-key` / `auto-update` (v3) requires a rooted device (`adb root` or `su`) with Trickcal actively running at the main lobby so runtime `.bss` seeds are populated.
 4. **Glossary & TM Discipline**:
-   - Follow `..\名字对照表.tsv` (fallback `names/名字对照表.tsv`) strictly (community author `如日然人` convention). Do not use the `其他写法` column for new translations, and do not invent transliterations for unlisted names.
+   - Follow `..\名字对照表.tsv` (fallback `names/名字对照表.tsv`) strictly (community author `如日然人` convention). Do not use the `其他写法` column for new translations, and do not invent transliterations for unlisted names. `names_missing()` checks `角色` and `地名/组织` entries with homonym guards for `나타` and `오르`.
    - Do **not** wholesale-overlay `custom_extra_10704_我的译文_仅补齐用_勿整份叠加.tsv` onto author-translated lines.
    - Preserve `<...>` rich-text tags and format placeholders. Keep TSV cells single-line with escaped `\n`/`\r`; `load_tsv_overrides()` unescapes them and `match_newline_style()` restores literal `\n` vs real newline per original row.
-   - `load_tsv_overrides()` accepts both 3-col (`key_or_hash\tkorean\tchinese`) and 5-col (`kr|scen|story\tkey\tkr\tbefore\tafter`) formats.
+   - `load_tsv_overrides()` accepts both 3-col (`key_or_hash\tkorean\tchinese`) and 5-col (`kr|scen|story\tkey\tkr\tbefore\tafter`) formats. When merging via `export-tm --tsv`, 64-bit `0x...` hashes are intentionally not stored in TM (hashes rotate per update; those UI rows persist via `by_kr`), named keys overwrite `story_by_key` (if already present or containing `Ep`/`Scenario`/`Story`) or `ui_by_key`, and `by_kr` uses `.setdefault()` (preserves existing author translations).
 
-## Recent Git History & Workspace State (as of 2026-12-25)
+## Recent Git History & Workspace State (as of 2026-12-26)
 
-- **Committed History (`origin/main` at `aefb6c3`)**:
-  - `3642c83`: Initial release (1.6.91+ one-click tool, TM, 4K fonts).
-  - `80c79f3`: Ver 10704 support — v3 runtime Unicorn key derivation, per-file magic, full `table/` pull, multi-device `--serial`.
-  - `1650d1b`: Added `match_newline_style()` and merged 3,525 Ver 10704 strings into TM.
-  - `2f12510`: Rebased TM onto 2026-12-10 `如日然人` patch; added `names/名字对照表.tsv`, `tools/*`, and `names_missing()` build-time checks.
-  - `aefb6c3`: Nightly sync adding `AGENTS.md`, `custom_extra_20261218.tsv` (2,045 lines), and updated `tm/master_tm.json.gz`.
-- **Uncommitted Local Changes (2026-12-24 update)**:
-  - `M trickcal_crypto.py`: Added `_uses_hmac_pads()` so `locate_key_provider_v3()` checks both direct HMAC wrappers and 1-level `bl` callees for `0x36`/`0x5c` (needed for 2026-12-24 `libpfc466105ae5e4c3e.so` where HMAC padding was outlined into a subfunction).
-  - `M tm/master_tm.json.gz`: Updated `2026-12-24T19:10:23` (`ui_by_key=63,041`, `ui_by_kr=59,322`, `story_by_key=261,835`, `story_by_kr=239,491`).
-  - `?? custom_extra_20261224.tsv`: 2,042-line incremental translation batch for 2026-12-24 update (`fa0928eb2103a00b8.client` / `t548f90a4c287e423`; `output/untranslated_*.tsv` now have 0 remaining rows).
+- **Committed History (`main...origin/main` clean at `10d2409`)**:
+  - `3642c83` (2026-11-28): Initial release (1.6.91+ one-click tool, TM, 4K fonts).
+  - `80c79f3` (2026-12-13): Ver 10704 support — v3 runtime Unicorn key derivation, per-file magic, full `table/` pull, multi-device `--serial`.
+  - `1650d1b` (2026-12-13): Added `match_newline_style()` and merged 3,525 Ver 10704 strings into TM.
+  - `2f12510` (2026-12-13): Rebased TM onto 2026-12-10 `如日然人` patch; added `names/名字对照表.tsv`, `tools/*`, and `names_missing()` build-time checks; restored 5 rows with missing placeholders.
+  - `aefb6c3` (2026-12-21): Nightly sync adding `AGENTS.md`, `custom_extra_20261218.tsv` (2,045 lines), and updated `tm/master_tm.json.gz`.
+  - `10d2409` (2026-12-25): Nightly sync committing `_uses_hmac_pads()` in `trickcal_crypto.py` (1-level `bl` callee check for 2026-12-24 `libpfc466105ae5e4c3e.so`), `custom_extra_20261224.tsv` (2,042 lines), updated `tm/master_tm.json.gz` (`2026-12-24T19:10:23`: `ui_by_key=63,041`, `ui_by_kr=59,322`, `story_by_key=261,835`, `story_by_kr=239,491`), expanded `AGENTS.md`, and `.agents/skills/trickcal-oneclick-ops/SKILL.md`.
+- **Current Runtime Artifacts (gitignored)**:
+  - `cache/latest_key.json`: Verified `v3-live-emu` key for `libpfc466105ae5e4c3e.so` (`hash_fn=0x5b7d0`, `hmac_fn=0x51f80`, `key_fn=0x54db0`, verified against `_verify_fa0928eb2103a00b8.client`).
+  - `output/`: Built 2026-12-24 patch (`fa0928eb2103a00b8.client` / `paged/t548f90a4c287e423`); `untranslated_ui.tsv` and `untranslated_story.tsv` both have 0 remaining rows.
