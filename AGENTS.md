@@ -15,7 +15,7 @@ Git remote: `origin` -> `https://github.com/KianaMei/trickcal-kr-oneclick.git` (
 - `README.md`: Technical history across 1.6.55 / 1.6.61 / 1.6.91 / 10704+ and user runbook.
 - `requirements.txt`: Python 3.10+ deps (`UnityPy>=1.25.0`, `pycryptodome`, `lz4`, `msgpack`, `pyelftools`, `capstone`, `unicorn`, `numpy`).
 - `tm/master_tm.json.gz`: Compressed dual-key TM (`ui_by_key`, `ui_by_kr`, `story_by_key`, `story_by_kr`, `meta`). Uncompressed `tm/master_tm.json` is gitignored.
-- `names/名字对照表.tsv`: Git-archived glossary (230 entries, UTF-8 without BOM). Parent `..\名字对照表.tsv` (UTF-8 with BOM) is authoritative when edited manually.
+- `names/名字对照表.tsv`: Git-archived glossary (230 entries: 133 `角色`, 9 `地名/组织`, 86 `术语/称谓`, 2 `备注`; UTF-8 without BOM). Parent `..\名字对照表.tsv` (UTF-8 with BOM, currently synced at 230 entries) is authoritative when edited manually.
 - `fonts/`: Pre-bundled 4K CJK fonts (`one mobile pop`, `systemfont`) copied into `output/Packages/fonts/` during `build`.
 - `tools/`: Glossary & TM maintenance scripts and seed lists:
   - `build_glossary.py`: Extracts candidate character/term translations from a community author patch.
@@ -39,7 +39,7 @@ Git remote: `origin` -> `https://github.com/KianaMei/trickcal-kr-oneclick.git` (
   - `libpa*.so` exports only 1 `q[16hex]` (returns 33-slot permuted vtable) + `JNI_OnLoad`; `seed32` is fed in 4x8B chunks into `.bss` at runtime.
   - `locate_key_provider_v3()` parses `.eh_frame_hdr` function bounds, scans `.text` for `movz+movk` building SplitMix64 constant `0x94D049BB133111EB` (`SM_C3`) to find `hash_fn`, finds its callee `hmac_fn` whose body or 1-level `bl` callee (`_uses_hmac_pads`) contains HMAC `ipad(0x36)` & `opad(0x5c)`, and takes `hmac_fn`'s first `bl` target as `key_fn`.
   - `read_live_libpa_rw()` (in `trickcal_tool.py`) reads the last writable `PT_LOAD` segment (`.data+.bss`) from `/proc/<pid>/mem` via root `dd | base64`.
-  - `derive_master_key_v3()` maps `PT_LOAD` segments into Unicorn ARM64, applies `.rela.dyn` `R_AARCH64_RELATIVE` (type `1027`), overlays `live_rw`, stubs `.plt` libc imports (`memcpy`, `memmove`, `__memcpy_chk`, `memset`, `strlen`, `malloc`, `calloc`, `free`), invokes `key_fn(OUT)`, and checks `X0 & 1 == 1`.
+  - `derive_master_key_v3()` maps `PT_LOAD` segments at base `0` into Unicorn ARM64, applies `.rela.dyn` `R_AARCH64_RELATIVE` (type `1027`), overlays `live_rw`, seeds a stack canary at `TPIDR_EL0 + 0x28`, hooks only `.plt` to stub libc imports (`memcpy`, `memmove`, `__memcpy_chk`, `memset`, `strlen`, `malloc`, `calloc`, `free`), invokes `key_fn(OUT)` (up to 200M insns), and checks `X0 & 1 == 1`.
   - Before caching to `cache/latest_key.json`, `_verify_key_with_phone_table()` pulls the largest `.client` table and confirms round-trip decryption.
 - **v2 (Ver 1.6.91–1.6.1127, >=6 `q[16hex]` exports or explicit `--il2cpp --libpa`)**:
   - `analyze_libpa()` + `extract_seed32_from_il2cpp()` + `derive_master_key_v2()` emulates the static seed constructor and `libpa` state machine using `const16 + GNU Build-ID + seed32`.
@@ -49,17 +49,20 @@ Git remote: `origin` -> `https://github.com/KianaMei/trickcal-kr-oneclick.git` (
   - v3 magic: `HMAC-SHA256(MK, "check:" + TextAsset.m_Name)[:4]`.
   - v2 magic: `HMAC-SHA256(MK, "check")[:4]`.
   - `magic_mode_of()` auto-detects v3 vs v2 so rebuilds preserve the original envelope mode.
-- **UI table (`TXT2`)**: `prefix (header) + u32(outer_len) + LZ4BlockArray(ext 98, 64KB chunks) -> msgpack bin("TXT2" + u32 count + u32 ver + u64 hashes[count] + u32 val_offs[count+1] + UTF-16LE pool)`.
+- **UI table (`TXT2`)**: `prefix (header) + u32(outer_len) + LZ4BlockArray(ext 98, 64KB LZ4HC-9 chunks) -> msgpack bin("TXT2" + u32 count + u32 ver + u64 hashes[count] + u32 val_offs[count+1] + UTF-16LE pool)`.
+  - `parse_ui_plaintext()` dynamically locates `outer_len` in offsets `16..48` (`off + 4 + olen == len(pt)` + MessagePack array tag) and also supports `TXT1` / `MPDICT`.
   - Key hashes use `text_key_hash(key_str, mk)` (SplitMix64 seeded by `HMAC-SHA256(MK, "text-key")[:16]`).
   - Matching precedence in `rebuild_ui_bundle()`: `extra_by_hash` > `extra_by_kr` > `extra_by_key` > `ui_by_kr` > `ui_by_key` (re-hashed under current `MASTER_KEY`).
 - **Paged story (`table/paged/*`)**: Multiple `TextAsset` pages (each `LZ4BlockArray -> msgpack dict`) plus `*Index*` assets.
   - Matching precedence in `rebuild_paged_bundle()`: `extra_by_key` > `extra_by_kr` > `story_by_key` > `story_by_kr`.
-  - Any `TextAsset` whose `m_Name` contains `"Index"` is strictly untouched.
+  - Any `TextAsset` whose `m_Name` contains `"Index"` is strictly untouched; only pages with changed entries are re-encoded and re-encrypted.
+- **TM loading (`load_tm`)**: Defaults to `tm/master_tm.json.gz` (gzip level 6) and transparently falls back between `.json` and `.json.gz` if only one exists.
 - **Auto-discovery (`auto_discover_tables`)**: Never hardcodes obfuscated filenames; identifies UI table (`*.client` > 500 KB, `TXT2`, `count > 20,000`) and paged story (`paged/*` > 2 MB, `> 500` TextAssets decrypting to dicts).
 
 ### 3. ADB & Device Environment (`trickcal_tool.py`)
 - Supports **Kuyo virtual space** (`/sdcard/Android/data/org.kuyo.game/Android/data/com.epidgames.trickcalrevive/files`, libs at `/data/user/0/org.kuyo.game/virtual/data/app/com.epidgames.trickcalrevive/lib/arm64`) and **standard Android** install; auto-selects device containing `Packages/` or respects `--serial` / `ANDROID_SERIAL`.
-- `ensure_game_not_running()` kills Kuyo game PIDs via root `kill -9` (`am force-stop` cannot terminate processes inside Kuyo).
+- `ensure_game_not_running()` kills Kuyo game PIDs via `kill -9` only when `adb_is_root()` is true (`adb root`), then falls back to `am force-stop` (which cannot terminate processes inside Kuyo); on `su`-only devices without `adb root`, close Trickcal manually before `install`/`restore`.
+- `cmd_auto_update()` deletes and re-pulls the entire `work_pull/orig_table/` (~60 MB) before `build` so stale table files from older versions never interfere with `auto_discover_tables()`.
 - `adb_push_with_perms()` aligns `chown` to target directory `uid:gid`, sets `chmod 660`, and verifies device-side `md5sum` against local MD5.
 
 ## Strict Invariants & Constraints
@@ -74,17 +77,19 @@ Git remote: `origin` -> `https://github.com/KianaMei/trickcal-kr-oneclick.git` (
    - Follow `..\名字对照表.tsv` (fallback `names/名字对照表.tsv`) strictly (community author `如日然人` convention). Do not use the `其他写法` column for new translations, and do not invent transliterations for unlisted names. `names_missing()` checks `角色` and `地名/组织` entries with homonym guards for `나타` and `오르`.
    - Do **not** wholesale-overlay `custom_extra_10704_我的译文_仅补齐用_勿整份叠加.tsv` onto author-translated lines.
    - Preserve `<...>` rich-text tags and format placeholders. Keep TSV cells single-line with escaped `\n`/`\r`; `load_tsv_overrides()` unescapes them and `match_newline_style()` restores literal `\n` vs real newline per original row.
-   - `load_tsv_overrides()` accepts both 3-col (`key_or_hash\tkorean\tchinese`) and 5-col (`kr|scen|story\tkey\tkr\tbefore\tafter`) formats. When merging via `export-tm --tsv`, 64-bit `0x...` hashes are intentionally not stored in TM (hashes rotate per update; those UI rows persist via `by_kr`), named keys overwrite `story_by_key` (if already present or containing `Ep`/`Scenario`/`Story`) or `ui_by_key`, and `by_kr` uses `.setdefault()` (preserves existing author translations).
+   - `load_tsv_overrides()` accepts both 3-col (`key_or_hash\tkorean\tchinese`) and 5-col (`kr|scen|story\tkey\tkr\tbefore\tafter`) formats, skipping empty/`cn == kr` rows and indexing `by_kr` only when Korean text contains Hangul (`KOR_RE`). Because it opens files with `encoding="utf-8"` (not `utf-8-sig`), override TSVs must be saved **UTF-8 without BOM** (a leading BOM breaks row 0 header/key matching). When merging via `export-tm --tsv`, 64-bit `0x...` hashes are intentionally not stored in TM (hashes rotate per update; those UI rows persist via `by_kr`), named keys overwrite `story_by_key` (if already present or containing `Ep`/`Scenario`/`Story`) or `ui_by_key`, and `by_kr` uses `.setdefault()` (preserves existing author translations).
 
-## Recent Git History & Workspace State (as of 2026-12-26)
+## Recent Git History & Workspace State (as of 2026-12-27)
 
-- **Committed History (`main...origin/main` clean at `10d2409`)**:
+- **Committed History (`main...origin/main` clean at `02dc369`)**:
   - `3642c83` (2026-11-28): Initial release (1.6.91+ one-click tool, TM, 4K fonts).
   - `80c79f3` (2026-12-13): Ver 10704 support — v3 runtime Unicorn key derivation, per-file magic, full `table/` pull, multi-device `--serial`.
   - `1650d1b` (2026-12-13): Added `match_newline_style()` and merged 3,525 Ver 10704 strings into TM.
   - `2f12510` (2026-12-13): Rebased TM onto 2026-12-10 `如日然人` patch; added `names/名字对照表.tsv`, `tools/*`, and `names_missing()` build-time checks; restored 5 rows with missing placeholders.
   - `aefb6c3` (2026-12-21): Nightly sync adding `AGENTS.md`, `custom_extra_20261218.tsv` (2,045 lines), and updated `tm/master_tm.json.gz`.
   - `10d2409` (2026-12-25): Nightly sync committing `_uses_hmac_pads()` in `trickcal_crypto.py` (1-level `bl` callee check for 2026-12-24 `libpfc466105ae5e4c3e.so`), `custom_extra_20261224.tsv` (2,042 lines), updated `tm/master_tm.json.gz` (`2026-12-24T19:10:23`: `ui_by_key=63,041`, `ui_by_kr=59,322`, `story_by_key=261,835`, `story_by_kr=239,491`), expanded `AGENTS.md`, and `.agents/skills/trickcal-oneclick-ops/SKILL.md`.
+  - `02dc369` (2026-12-26): Nightly sync updating `AGENTS.md` and `.agents/skills/trickcal-oneclick-ops/SKILL.md` (library discovery criteria, `export-tm --tsv` merge semantics, `tools/` path-resolution caveats).
 - **Current Runtime Artifacts (gitignored)**:
   - `cache/latest_key.json`: Verified `v3-live-emu` key for `libpfc466105ae5e4c3e.so` (`hash_fn=0x5b7d0`, `hmac_fn=0x51f80`, `key_fn=0x54db0`, verified against `_verify_fa0928eb2103a00b8.client`).
   - `output/`: Built 2026-12-24 patch (`fa0928eb2103a00b8.client` / `paged/t548f90a4c287e423`); `untranslated_ui.tsv` and `untranslated_story.tsv` both have 0 remaining rows.
+  - `backups/LATEST.txt`: Points to `backups/backup_20261224_190453`.

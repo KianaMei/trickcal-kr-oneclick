@@ -32,8 +32,8 @@ Pass `--serial <device_id>` or set `ANDROID_SERIAL` when multiple ADB devices ar
 2. Translate column 3 strictly following `..\名字对照表.tsv` (fallback `names/名字对照表.tsv`):
    - Keep `<...>` tags and format placeholders intact.
    - Escape newlines as literal `\n` (never raw newlines or Tabs inside cells).
-   - Save combined batch as `custom_extra_<YYYYMMDD>.tsv`.
-3. Rebuild offline & verify:
+   - Save combined batch as `custom_extra_<YYYYMMDD>.tsv` in **UTF-8 without BOM** (`load_tsv_overrides()` opens with `encoding="utf-8"`, not `utf-8-sig`, so a BOM on row 0 breaks header/key detection).
+3. Rebuild offline & verify (copies `fonts/` into `output/Packages/fonts/` and runs full `audit_packages()` automatically):
    ```powershell
    python trickcal_tool.py build --orig-table work_pull/orig_table --extra custom_extra_<YYYYMMDD>.tsv
    ```
@@ -72,6 +72,7 @@ Pass `--serial <device_id>` or set `ANDROID_SERIAL` when multiple ADB devices ar
   `python trickcal_tool.py restore`
 - Restore a specific backup:
   `python trickcal_tool.py restore --backup backups/backup_<YYYYMMDD_HHMMSS>`
+- **Kuyo process-stop caveat (`ensure_game_not_running`)**: `kill -9` is only executed when `adb_is_root()` is true (`adb root`). On `su`-only devices without `adb root`, `am force-stop` cannot kill processes inside Kuyo — close Trickcal manually inside Kuyo before `install` / `restore` (or run `adb root`).
 
 ## 5. Debugging `libpa*.so` / v3 Key Derivation Failures
 
