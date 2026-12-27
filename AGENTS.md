@@ -11,7 +11,7 @@ Git remote: `origin` -> `https://github.com/KianaMei/trickcal-kr-oneclick.git` (
 ### Tracked Repository Files
 - `trickcal_tool.py` (1,149 lines): Main CLI (`auto-update`, `extract-key`, `export-tm`, `build`, `audit`, `install`, `restore`), ADB device/Kuyo management, TM/TSV loading, glossary deviation checks, and bundle rebuild/audit orchestration.
 - `trickcal_crypto.py` (1,013 lines): Core reverse-engineering & codec engine — ELF/Build-ID inspection, v2 static + v3 runtime Unicorn ARM64 key derivation, v1/v2/v3 AES-256-CBC + HMAC-SHA256 cipher, SplitMix64 `text_key_hash`, LZ4BlockArray (MessagePack ext 98), `TXT1`/`TXT2`/`MPDICT` codecs, heuristic table discovery, and UnityFS header inspection.
-- `一键工具.bat`: UTF-8 interactive Windows menu wrapping `trickcal_tool.py` (`[1]`–`[6]` for auto-update, build, custom_extra rebuild, install, restore, audit).
+- `一键工具.bat`: UTF-8 interactive Windows menu wrapping `trickcal_tool.py` (`[1]`–`[6]` for auto-update, build, `custom_extra.tsv` rebuild+install, install, restore, audit; falls back to `%USERPROFILE%\anaconda3\python.exe` if `python` is not on `PATH`).
 - `README.md`: Technical history across 1.6.55 / 1.6.61 / 1.6.91 / 10704+ and user runbook.
 - `requirements.txt`: Python 3.10+ deps (`UnityPy>=1.25.0`, `pycryptodome`, `lz4`, `msgpack`, `pyelftools`, `capstone`, `unicorn`, `numpy`).
 - `tm/master_tm.json.gz`: Compressed dual-key TM (`ui_by_key`, `ui_by_kr`, `story_by_key`, `story_by_kr`, `meta`). Uncompressed `tm/master_tm.json` is gitignored.
@@ -63,6 +63,7 @@ Git remote: `origin` -> `https://github.com/KianaMei/trickcal-kr-oneclick.git` (
 - Supports **Kuyo virtual space** (`/sdcard/Android/data/org.kuyo.game/Android/data/com.epidgames.trickcalrevive/files`, libs at `/data/user/0/org.kuyo.game/virtual/data/app/com.epidgames.trickcalrevive/lib/arm64`) and **standard Android** install; auto-selects device containing `Packages/` or respects `--serial` / `ANDROID_SERIAL`.
 - `ensure_game_not_running()` kills Kuyo game PIDs via `kill -9` only when `adb_is_root()` is true (`adb root`), then falls back to `am force-stop` (which cannot terminate processes inside Kuyo); on `su`-only devices without `adb root`, close Trickcal manually before `install`/`restore`.
 - `cmd_auto_update()` deletes and re-pulls the entire `work_pull/orig_table/` (~60 MB) before `build` so stale table files from older versions never interfere with `auto_discover_tables()`.
+- `cmd_install()` selectively backs up only the device files matching `output/Packages` into `backups/backup_YYYYMMDD_HHMMSS/Packages/` (updating `backups/LATEST.txt`) before pushing; `cmd_restore()` delegates back to `cmd_install(..., no_backup=True)`.
 - `adb_push_with_perms()` aligns `chown` to target directory `uid:gid`, sets `chmod 660`, and verifies device-side `md5sum` against local MD5.
 
 ## Strict Invariants & Constraints
@@ -70,7 +71,7 @@ Git remote: `origin` -> `https://github.com/KianaMei/trickcal-kr-oneclick.git` (
 1. **UnityFS Preservation**: Always save modified bundles with `env.file.save(packer="original")` to preserve `UnityFS v8` / `6000.3.13f1` / `flags=0x243`. **Never** use `packer="lz4"` (corrupts flags to `0xc2`). `audit_packages()` fails if `flags != 0x243` or any page errors.
 2. **No Hardcoded Offsets, Keys, or Table Filenames**: Every update rotates `MASTER_KEY`, native crypto `.so` name/addresses, and obfuscated table filenames. Keep `trickcal_crypto.py` / `trickcal_tool.py` fully dynamic.
    - **Known `tools/` script caveats**:
-     - `tools/build_glossary.py`, `tools/finalize_glossary.py`, and `tools/rebase_tm.py` compute `ROOT = dirname(dirname(__file__))` and `TOOL = os.path.join(ROOT, "Trickcal_OneClick")` (leftover from when they lived in the parent directory), which resolves `TOOL` to non-existent `Trickcal_OneClick\Trickcal_OneClick`. Fix `TOOL = os.path.dirname(HERE)` / `ROOT = os.path.dirname(TOOL)` before running them.
+     - `tools/build_glossary.py`, `tools/finalize_glossary.py`, and `tools/rebase_tm.py` compute `ROOT = dirname(dirname(__file__))` and `TOOL = os.path.join(ROOT, "Trickcal_OneClick")` (leftover from when they lived in the parent directory): `ROOT` resolves to `Trickcal_OneClick/` instead of its parent (affecting `..\名字对照表.tsv`/`.md`), and `TOOL` resolves to non-existent `Trickcal_OneClick\Trickcal_OneClick`. Fix `TOOL = os.path.dirname(HERE)` / `ROOT = os.path.dirname(TOOL)` before running them.
      - `tools/build_glossary.py` and `tools/rebase_tm.py` also hardcode 10704 filenames (`f3480ad8d009da8fa.client` / `paged/t3c64b81c5973313d`) in `load()`. Replace with `tc.auto_discover_tables()` or updated filenames before running against post-10704 patches.
 3. **v3 Runtime Prerequisite**: `extract-key` / `auto-update` (v3) requires a rooted device (`adb root` or `su`) with Trickcal actively running at the main lobby so runtime `.bss` seeds are populated.
 4. **Glossary & TM Discipline**:
@@ -79,9 +80,9 @@ Git remote: `origin` -> `https://github.com/KianaMei/trickcal-kr-oneclick.git` (
    - Preserve `<...>` rich-text tags and format placeholders. Keep TSV cells single-line with escaped `\n`/`\r`; `load_tsv_overrides()` unescapes them and `match_newline_style()` restores literal `\n` vs real newline per original row.
    - `load_tsv_overrides()` accepts both 3-col (`key_or_hash\tkorean\tchinese`) and 5-col (`kr|scen|story\tkey\tkr\tbefore\tafter`) formats, skipping empty/`cn == kr` rows and indexing `by_kr` only when Korean text contains Hangul (`KOR_RE`). Because it opens files with `encoding="utf-8"` (not `utf-8-sig`), override TSVs must be saved **UTF-8 without BOM** (a leading BOM breaks row 0 header/key matching). When merging via `export-tm --tsv`, 64-bit `0x...` hashes are intentionally not stored in TM (hashes rotate per update; those UI rows persist via `by_kr`), named keys overwrite `story_by_key` (if already present or containing `Ep`/`Scenario`/`Story`) or `ui_by_key`, and `by_kr` uses `.setdefault()` (preserves existing author translations).
 
-## Recent Git History & Workspace State (as of 2026-12-27)
+## Recent Git History & Workspace State (as of 2026-12-28)
 
-- **Committed History (`main...origin/main` clean at `02dc369`)**:
+- **Committed History (`main...origin/main` clean at `da0900e`)**:
   - `3642c83` (2026-11-28): Initial release (1.6.91+ one-click tool, TM, 4K fonts).
   - `80c79f3` (2026-12-13): Ver 10704 support — v3 runtime Unicorn key derivation, per-file magic, full `table/` pull, multi-device `--serial`.
   - `1650d1b` (2026-12-13): Added `match_newline_style()` and merged 3,525 Ver 10704 strings into TM.
@@ -89,7 +90,8 @@ Git remote: `origin` -> `https://github.com/KianaMei/trickcal-kr-oneclick.git` (
   - `aefb6c3` (2026-12-21): Nightly sync adding `AGENTS.md`, `custom_extra_20261218.tsv` (2,045 lines), and updated `tm/master_tm.json.gz`.
   - `10d2409` (2026-12-25): Nightly sync committing `_uses_hmac_pads()` in `trickcal_crypto.py` (1-level `bl` callee check for 2026-12-24 `libpfc466105ae5e4c3e.so`), `custom_extra_20261224.tsv` (2,042 lines), updated `tm/master_tm.json.gz` (`2026-12-24T19:10:23`: `ui_by_key=63,041`, `ui_by_kr=59,322`, `story_by_key=261,835`, `story_by_kr=239,491`), expanded `AGENTS.md`, and `.agents/skills/trickcal-oneclick-ops/SKILL.md`.
   - `02dc369` (2026-12-26): Nightly sync updating `AGENTS.md` and `.agents/skills/trickcal-oneclick-ops/SKILL.md` (library discovery criteria, `export-tm --tsv` merge semantics, `tools/` path-resolution caveats).
+  - `da0900e` (2026-12-27): Nightly sync updating `AGENTS.md` and `.agents/skills/trickcal-oneclick-ops/SKILL.md` (UTF-8 no-BOM requirement for override TSVs, `ensure_game_not_running()` Kuyo/root caveat, glossary category breakdown, Unicorn base-0/canary details).
 - **Current Runtime Artifacts (gitignored)**:
-  - `cache/latest_key.json`: Verified `v3-live-emu` key for `libpfc466105ae5e4c3e.so` (`hash_fn=0x5b7d0`, `hmac_fn=0x51f80`, `key_fn=0x54db0`, verified against `_verify_fa0928eb2103a00b8.client`).
+  - `cache/latest_key.json`: Verified `v3-live-emu` key for `libpfc466105ae5e4c3e.so` (`hash_fn=0x5b7d0`, `hmac_fn=0x51f80`, `key_fn=0x54db0`, `rw_vaddr=0x9a320`, verified against `_verify_fa0928eb2103a00b8.client`).
   - `output/`: Built 2026-12-24 patch (`fa0928eb2103a00b8.client` / `paged/t548f90a4c287e423`); `untranslated_ui.tsv` and `untranslated_story.tsv` both have 0 remaining rows.
   - `backups/LATEST.txt`: Points to `backups/backup_20261224_190453`.

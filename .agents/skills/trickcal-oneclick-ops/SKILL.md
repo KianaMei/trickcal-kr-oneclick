@@ -51,7 +51,7 @@ Pass `--serial <device_id>` or set `ANDROID_SERIAL` when multiple ADB devices ar
 ## 3. Rebase TM from Community Patch & Update Glossary
 
 1. **Pre-flight fixes required in `tools/`**:
-   - **Path resolution bug**: `tools/build_glossary.py`, `tools/finalize_glossary.py`, and `tools/rebase_tm.py` compute `ROOT = dirname(dirname(__file__))` and `TOOL = os.path.join(ROOT, "Trickcal_OneClick")` (which resolves to non-existent `Trickcal_OneClick\Trickcal_OneClick`). Fix `TOOL = os.path.dirname(HERE)` and `ROOT = os.path.dirname(TOOL)` before running.
+   - **Path resolution bug**: `tools/build_glossary.py`, `tools/finalize_glossary.py`, and `tools/rebase_tm.py` compute `ROOT = dirname(dirname(__file__))` and `TOOL = os.path.join(ROOT, "Trickcal_OneClick")`, causing `ROOT` to point to `Trickcal_OneClick/` (instead of its parent containing `..\名字对照表.tsv`/`.md`) and `TOOL` to point to non-existent `Trickcal_OneClick\Trickcal_OneClick`. Fix `TOOL = os.path.dirname(HERE)` and `ROOT = os.path.dirname(TOOL)` before running.
    - **Hardcoded filenames**: `tools/build_glossary.py` and `tools/rebase_tm.py` hardcode 10704 table names (`f3480ad8d009da8fa.client` / `paged/t3c64b81c5973313d`) in `load()`. Update `load()` to use `tc.auto_discover_tables()` (or the new patch's filenames) before running on newer game versions.
 2. Rebase TM onto a new `如日然人` patch:
    ```powershell
