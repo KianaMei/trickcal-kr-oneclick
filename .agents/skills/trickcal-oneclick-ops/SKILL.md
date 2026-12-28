@@ -76,17 +76,23 @@ Pass `--serial <device_id>` or set `ANDROID_SERIAL` when multiple ADB devices ar
 
 ## 5. Debugging `libpa*.so` / v3 Key Derivation Failures
 
-When a game update breaks `extract-key` (can replay offline using saved `work_pull/libs/lib*.so` and `work_pull/live_rw.bin` via `python trickcal_tool.py extract-key --libpa <so> --live-rw work_pull/live_rw.bin`):
+When a game update breaks `extract-key`, replay offline without ADB using saved `work_pull/libs/lib*.so` and `work_pull/live_rw.bin`:
+```powershell
+python trickcal_tool.py extract-key --libpa work_pull/libs/<lib>.so --live-rw work_pull/live_rw.bin
+```
+Note: offline `--live-rw` replay skips `_verify_key_with_phone_table()` (writes `cache/latest_key.json` without a `verify` block); validate the derived key against pulled tables via `python trickcal_tool.py audit --packages output/Packages` or `build --orig-table work_pull/orig_table`.
 
 0. **Library not detected (`_pull_libpa_candidates` / `find_libpa_in_dir`)**:
    - `_pull_libpa_candidates()` only pulls `.so` files `<= 8 MB` matching `^lib[a-z]{1,4}[0-9a-f]{8,32}\.so$` (e.g., `libpfc466105ae5e4c3e.so`). Check device `lib/arm64` if the naming scheme or file size changed.
    - `find_libpa_in_dir()` requires at least one `q[0-9a-f]{16}` `.dynsym` export AND ARMv8 hardware AES instructions (`(word & 0xFFFFFC00) == 0x4E285800`).
-1. **Key provider not found (`locate_key_provider_v3`)**:
+1. **Live memory dump fails (`read_live_libpa_rw`)**:
+   - Confirm Trickcal is running at the main lobby (`pidof com.epidgames.trickcalrevive`), `libpa` has an offset-`00000000` entry in `/proc/<pid>/maps`, and device `dd` supports `iflag=skip_bytes,count_bytes`.
+2. **Key provider not found (`locate_key_provider_v3`)**:
    - Check if `SM_C3` (`0x94D049BB133111EB`) is loaded via literal pool / `.rodata` instead of `movz+movk`.
    - Check call depth between `hash_fn` -> `hmac_fn` -> `0x36`/`0x5c` pads (`_uses_hmac_pads` currently checks depth 0 and depth 1; extend if further outlined).
    - Check if `key_fn` is no longer the first `bl` inside `hmac_fn`.
-2. **Unicorn emulation error (`derive_master_key_v3`)**:
+3. **Unicorn emulation error (`derive_master_key_v3`)**:
    - Missing libc import (`取密钥函数用到了未模拟的外部函数 <name>`): add the import handler in `do_import()` inside `derive_master_key_v3()`.
    - Return value `X0 & 1 == 0`: game was not yet at main lobby when `live_rw.bin` was dumped, or `.bss` readiness state changed.
-3. **Round-trip decryption fails (`_verify_key_with_phone_table`)**:
+4. **Round-trip decryption fails (`_verify_key_with_phone_table`)**:
    - Inspect first 4 bytes of `TextAsset.m_Script` to check whether magic/IV HMAC labels (`"check:"`, `"iv:"`, `"text-key"`) or envelope layout changed.

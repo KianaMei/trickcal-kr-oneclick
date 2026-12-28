@@ -38,9 +38,9 @@ Git remote: `origin` -> `https://github.com/KianaMei/trickcal-kr-oneclick.git` (
   - Library discovery: `_pull_libpa_candidates()` clears stale `work_pull/libs/*.so` and pulls `.so` files `<= 8 MB` matching `^lib[a-z]{1,4}[0-9a-f]{8,32}\.so$` (prefix is not always `libpa`, e.g., `libpfc466105ae5e4c3e.so`); `find_libpa_in_dir()` verifies both `q[0-9a-f]{16}` `.dynsym` exports and ARMv8 hardware AES instructions (`(word & 0xFFFFFC00) == 0x4E285800`).
   - `libpa*.so` exports only 1 `q[16hex]` (returns 33-slot permuted vtable) + `JNI_OnLoad`; `seed32` is fed in 4x8B chunks into `.bss` at runtime.
   - `locate_key_provider_v3()` parses `.eh_frame_hdr` function bounds, scans `.text` for `movz+movk` building SplitMix64 constant `0x94D049BB133111EB` (`SM_C3`) to find `hash_fn`, finds its callee `hmac_fn` whose body or 1-level `bl` callee (`_uses_hmac_pads`) contains HMAC `ipad(0x36)` & `opad(0x5c)`, and takes `hmac_fn`'s first `bl` target as `key_fn`.
-  - `read_live_libpa_rw()` (in `trickcal_tool.py`) reads the last writable `PT_LOAD` segment (`.data+.bss`) from `/proc/<pid>/mem` via root `dd | base64`.
+  - `read_live_libpa_rw()` (in `trickcal_tool.py`) locates `libpa`'s offset-`00000000` mapping in `/proc/<pid>/maps` and reads the last writable `PT_LOAD` segment (`.data+.bss`) from `/proc/<pid>/mem` via root `dd iflag=skip_bytes,count_bytes | base64`.
   - `derive_master_key_v3()` maps `PT_LOAD` segments at base `0` into Unicorn ARM64, applies `.rela.dyn` `R_AARCH64_RELATIVE` (type `1027`), overlays `live_rw`, seeds a stack canary at `TPIDR_EL0 + 0x28`, hooks only `.plt` to stub libc imports (`memcpy`, `memmove`, `__memcpy_chk`, `memset`, `strlen`, `malloc`, `calloc`, `free`), invokes `key_fn(OUT)` (up to 200M insns), and checks `X0 & 1 == 1`.
-  - Before caching to `cache/latest_key.json`, `_verify_key_with_phone_table()` pulls the largest `.client` table and confirms round-trip decryption.
+  - Before caching to `cache/latest_key.json`, `_verify_key_with_phone_table()` pulls the largest `.client` table and confirms round-trip decryption (skipped during offline `--libpa ... --live-rw ...` replay).
 - **v2 (Ver 1.6.91–1.6.1127, >=6 `q[16hex]` exports or explicit `--il2cpp --libpa`)**:
   - `analyze_libpa()` + `extract_seed32_from_il2cpp()` + `derive_master_key_v2()` emulates the static seed constructor and `libpa` state machine using `const16 + GNU Build-ID + seed32`.
 
@@ -56,8 +56,8 @@ Git remote: `origin` -> `https://github.com/KianaMei/trickcal-kr-oneclick.git` (
 - **Paged story (`table/paged/*`)**: Multiple `TextAsset` pages (each `LZ4BlockArray -> msgpack dict`) plus `*Index*` assets.
   - Matching precedence in `rebuild_paged_bundle()`: `extra_by_key` > `extra_by_kr` > `story_by_key` > `story_by_kr`.
   - Any `TextAsset` whose `m_Name` contains `"Index"` is strictly untouched; only pages with changed entries are re-encoded and re-encrypted.
-- **TM loading (`load_tm`)**: Defaults to `tm/master_tm.json.gz` (gzip level 6) and transparently falls back between `.json` and `.json.gz` if only one exists.
-- **Auto-discovery (`auto_discover_tables`)**: Never hardcodes obfuscated filenames; identifies UI table (`*.client` > 500 KB, `TXT2`, `count > 20,000`) and paged story (`paged/*` > 2 MB, `> 500` TextAssets decrypting to dicts).
+- **TM loading & ingestion (`load_tm` / `cmd_export_tm`)**: Defaults to `tm/master_tm.json.gz` (gzip level 6) and transparently falls back between `.json` and `.json.gz` if only one exists. `export-tm` supports four ingestion sources: `--legacy-kr` (v1 PBKDF2 `MPDICT`/`TXT1` into `ui_by_key`), `--orig-ui` + `--patch-ui` (re-hashes `ui_by_key` to refresh CJK values and populates `ui_by_kr`), `--patch-paged` (+ optional `--orig-paged`, into `story_by_key`/`story_by_kr`), and `--tsv`.
+- **Auto-discovery (`auto_discover_tables`)**: Never hardcodes obfuscated filenames; scans descending by file size to identify UI table (`*.client` > 500 KB, `TXT2`, `count > 20,000`) and paged story (`paged/*` > 2 MB, `> 500` TextAssets with first non-`Index` pages decrypting to dicts).
 
 ### 3. ADB & Device Environment (`trickcal_tool.py`)
 - Supports **Kuyo virtual space** (`/sdcard/Android/data/org.kuyo.game/Android/data/com.epidgames.trickcalrevive/files`, libs at `/data/user/0/org.kuyo.game/virtual/data/app/com.epidgames.trickcalrevive/lib/arm64`) and **standard Android** install; auto-selects device containing `Packages/` or respects `--serial` / `ANDROID_SERIAL`.
@@ -71,18 +71,18 @@ Git remote: `origin` -> `https://github.com/KianaMei/trickcal-kr-oneclick.git` (
 1. **UnityFS Preservation**: Always save modified bundles with `env.file.save(packer="original")` to preserve `UnityFS v8` / `6000.3.13f1` / `flags=0x243`. **Never** use `packer="lz4"` (corrupts flags to `0xc2`). `audit_packages()` fails if `flags != 0x243` or any page errors.
 2. **No Hardcoded Offsets, Keys, or Table Filenames**: Every update rotates `MASTER_KEY`, native crypto `.so` name/addresses, and obfuscated table filenames. Keep `trickcal_crypto.py` / `trickcal_tool.py` fully dynamic.
    - **Known `tools/` script caveats**:
-     - `tools/build_glossary.py`, `tools/finalize_glossary.py`, and `tools/rebase_tm.py` compute `ROOT = dirname(dirname(__file__))` and `TOOL = os.path.join(ROOT, "Trickcal_OneClick")` (leftover from when they lived in the parent directory): `ROOT` resolves to `Trickcal_OneClick/` instead of its parent (affecting `..\名字对照表.tsv`/`.md`), and `TOOL` resolves to non-existent `Trickcal_OneClick\Trickcal_OneClick`. Fix `TOOL = os.path.dirname(HERE)` / `ROOT = os.path.dirname(TOOL)` before running them.
+     - `tools/build_glossary.py` (sets `TOOL` only), `tools/finalize_glossary.py`, and `tools/rebase_tm.py` compute `dirname(dirname(__file__))` as parent `ROOT` and `TOOL = os.path.join(ROOT, "Trickcal_OneClick")` (leftover from when they lived in the parent directory): `ROOT` resolves to `Trickcal_OneClick/` instead of its parent (affecting `..\名字对照表.tsv`/`.md`), and `TOOL` resolves to non-existent `Trickcal_OneClick\Trickcal_OneClick`. Fix `TOOL = os.path.dirname(HERE)` / `ROOT = os.path.dirname(TOOL)` before running them.
      - `tools/build_glossary.py` and `tools/rebase_tm.py` also hardcode 10704 filenames (`f3480ad8d009da8fa.client` / `paged/t3c64b81c5973313d`) in `load()`. Replace with `tc.auto_discover_tables()` or updated filenames before running against post-10704 patches.
 3. **v3 Runtime Prerequisite**: `extract-key` / `auto-update` (v3) requires a rooted device (`adb root` or `su`) with Trickcal actively running at the main lobby so runtime `.bss` seeds are populated.
 4. **Glossary & TM Discipline**:
-   - Follow `..\名字对照表.tsv` (fallback `names/名字对照表.tsv`) strictly (community author `如日然人` convention). Do not use the `其他写法` column for new translations, and do not invent transliterations for unlisted names. `names_missing()` checks `角色` and `地名/组织` entries with homonym guards for `나타` and `오르`.
+   - Follow `..\名字对照表.tsv` (fallback `names/名字对照表.tsv`; `load_glossary()` reads with `utf-8-sig` so both BOM and non-BOM work) strictly (community author `如日然人` convention). Do not use the `其他写法` column for new translations, and do not invent transliterations for unlisted names. `names_missing()` checks `角色` and `地名/组织` entries with homonym guards for `나타` and `오르`.
    - Do **not** wholesale-overlay `custom_extra_10704_我的译文_仅补齐用_勿整份叠加.tsv` onto author-translated lines.
    - Preserve `<...>` rich-text tags and format placeholders. Keep TSV cells single-line with escaped `\n`/`\r`; `load_tsv_overrides()` unescapes them and `match_newline_style()` restores literal `\n` vs real newline per original row.
    - `load_tsv_overrides()` accepts both 3-col (`key_or_hash\tkorean\tchinese`) and 5-col (`kr|scen|story\tkey\tkr\tbefore\tafter`) formats, skipping empty/`cn == kr` rows and indexing `by_kr` only when Korean text contains Hangul (`KOR_RE`). Because it opens files with `encoding="utf-8"` (not `utf-8-sig`), override TSVs must be saved **UTF-8 without BOM** (a leading BOM breaks row 0 header/key matching). When merging via `export-tm --tsv`, 64-bit `0x...` hashes are intentionally not stored in TM (hashes rotate per update; those UI rows persist via `by_kr`), named keys overwrite `story_by_key` (if already present or containing `Ep`/`Scenario`/`Story`) or `ui_by_key`, and `by_kr` uses `.setdefault()` (preserves existing author translations).
 
-## Recent Git History & Workspace State (as of 2026-12-28)
+## Recent Git History & Workspace State (as of 2026-12-29)
 
-- **Committed History (`main...origin/main` clean at `da0900e`)**:
+- **Committed History (`main...origin/main` clean at `1e2c4f6`)**:
   - `3642c83` (2026-11-28): Initial release (1.6.91+ one-click tool, TM, 4K fonts).
   - `80c79f3` (2026-12-13): Ver 10704 support — v3 runtime Unicorn key derivation, per-file magic, full `table/` pull, multi-device `--serial`.
   - `1650d1b` (2026-12-13): Added `match_newline_style()` and merged 3,525 Ver 10704 strings into TM.
@@ -91,7 +91,8 @@ Git remote: `origin` -> `https://github.com/KianaMei/trickcal-kr-oneclick.git` (
   - `10d2409` (2026-12-25): Nightly sync committing `_uses_hmac_pads()` in `trickcal_crypto.py` (1-level `bl` callee check for 2026-12-24 `libpfc466105ae5e4c3e.so`), `custom_extra_20261224.tsv` (2,042 lines), updated `tm/master_tm.json.gz` (`2026-12-24T19:10:23`: `ui_by_key=63,041`, `ui_by_kr=59,322`, `story_by_key=261,835`, `story_by_kr=239,491`), expanded `AGENTS.md`, and `.agents/skills/trickcal-oneclick-ops/SKILL.md`.
   - `02dc369` (2026-12-26): Nightly sync updating `AGENTS.md` and `.agents/skills/trickcal-oneclick-ops/SKILL.md` (library discovery criteria, `export-tm --tsv` merge semantics, `tools/` path-resolution caveats).
   - `da0900e` (2026-12-27): Nightly sync updating `AGENTS.md` and `.agents/skills/trickcal-oneclick-ops/SKILL.md` (UTF-8 no-BOM requirement for override TSVs, `ensure_game_not_running()` Kuyo/root caveat, glossary category breakdown, Unicorn base-0/canary details).
+  - `1e2c4f6` (2026-12-28): Nightly sync updating `AGENTS.md` and `.agents/skills/trickcal-oneclick-ops/SKILL.md` (`一键工具.bat` Anaconda Python fallback, `cmd_install()`/`cmd_restore()` selective backup behavior, `ROOT` path-bug clarification, `rw_vaddr` cache note).
 - **Current Runtime Artifacts (gitignored)**:
-  - `cache/latest_key.json`: Verified `v3-live-emu` key for `libpfc466105ae5e4c3e.so` (`hash_fn=0x5b7d0`, `hmac_fn=0x51f80`, `key_fn=0x54db0`, `rw_vaddr=0x9a320`, verified against `_verify_fa0928eb2103a00b8.client`).
+  - `cache/latest_key.json`: Verified `v3-live-emu` key for `libpfc466105ae5e4c3e.so` (`hash_fn=0x5b7d0`, `hmac_fn=0x51f80`, `key_fn=0x54db0`, `rw_vaddr=0x9a320`, `imports=[]`, verified against `_verify_fa0928eb2103a00b8.client`).
   - `output/`: Built 2026-12-24 patch (`fa0928eb2103a00b8.client` / `paged/t548f90a4c287e423`); `untranslated_ui.tsv` and `untranslated_story.tsv` both have 0 remaining rows.
   - `backups/LATEST.txt`: Points to `backups/backup_20261224_190453`.
