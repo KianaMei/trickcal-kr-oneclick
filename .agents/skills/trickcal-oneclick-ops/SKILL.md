@@ -37,7 +37,7 @@ Pass `--serial <device_id>` or set `ANDROID_SERIAL` when multiple ADB devices ar
    ```powershell
    python trickcal_tool.py build --orig-table work_pull/orig_table --extra custom_extra_<YYYYMMDD>.tsv
    ```
-   Check `untranslated_kr` == 0 and review `name_deviations` / `name_dev_top`.
+   Multiple TSVs can be passed to `--extra` (or `export-tm --tsv`), applied left-to-right so later files win on duplicates. Check `untranslated_kr` == 0 and review `name_deviations` / `name_dev_top`.
 4. Install & verify MD5 on device:
    ```powershell
    python trickcal_tool.py install --packages output/Packages
@@ -52,7 +52,7 @@ Pass `--serial <device_id>` or set `ANDROID_SERIAL` when multiple ADB devices ar
 
 1. **Pre-flight fixes required in `tools/`**:
    - **Path resolution bug**: `tools/build_glossary.py`, `tools/finalize_glossary.py`, and `tools/rebase_tm.py` compute `ROOT = dirname(dirname(__file__))` and `TOOL = os.path.join(ROOT, "Trickcal_OneClick")`, causing `ROOT` to point to `Trickcal_OneClick/` (instead of its parent containing `..\名字对照表.tsv`/`.md`) and `TOOL` to point to non-existent `Trickcal_OneClick\Trickcal_OneClick`. Fix `TOOL = os.path.dirname(HERE)` and `ROOT = os.path.dirname(TOOL)` before running.
-   - **Hardcoded filenames**: `tools/build_glossary.py` and `tools/rebase_tm.py` hardcode 10704 table names (`f3480ad8d009da8fa.client` / `paged/t3c64b81c5973313d`) in `load()`. Update `load()` to use `tc.auto_discover_tables()` (or the new patch's filenames) before running on newer game versions.
+   - **Hardcoded filenames & key parsing**: `tools/build_glossary.py` and `tools/rebase_tm.py` hardcode 10704 table names (`f3480ad8d009da8fa.client` / `paged/t3c64b81c5973313d`) in `load()` and parse `cache/latest_key.json` via string split on `'"master_key": "'`. Update `load()` to use `tc.auto_discover_tables()` (or the new patch's filenames) before running on newer game versions.
 2. Rebase TM onto a new `如日然人` patch:
    ```powershell
    python tools/rebase_tm.py "<patch_dir>\Packages"
@@ -96,3 +96,6 @@ Note: offline `--live-rw` replay skips `_verify_key_with_phone_table()` (writes 
    - Return value `X0 & 1 == 0`: game was not yet at main lobby when `live_rw.bin` was dumped, or `.bss` readiness state changed.
 4. **Round-trip decryption fails (`_verify_key_with_phone_table`)**:
    - Inspect first 4 bytes of `TextAsset.m_Script` to check whether magic/IV HMAC labels (`"check:"`, `"iv:"`, `"text-key"`) or envelope layout changed.
+5. **Table auto-discovery or `TXT2` parse fails (`auto_discover_tables` / `parse_ui_plaintext`)**:
+   - `parse_ui_plaintext()` matches MessagePack array tag `pt[off + 4] in (0x92, 0x93, 0x94, 0x95, 0xDC, 0xDD)` (fixarray 2..5 or array16/32); extend with `0x96..0x9F` if a future UI table spans 6..15 LZ4 chunks.
+   - `auto_discover_tables()` inspects only `tas[:5]` when validating non-`Index` paged story assets; expand the slice if more than 5 `Index` assets precede data pages.
