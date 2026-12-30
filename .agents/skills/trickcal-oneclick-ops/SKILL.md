@@ -37,7 +37,7 @@ Pass `--serial <device_id>` or set `ANDROID_SERIAL` when multiple ADB devices ar
    ```powershell
    python trickcal_tool.py build --orig-table work_pull/orig_table --extra custom_extra_<YYYYMMDD>.tsv
    ```
-   Multiple TSVs can be passed to `--extra` (or `export-tm --tsv`), applied left-to-right so later files win on duplicates. Check `untranslated_kr` == 0 and review `name_deviations` / `name_dev_top`.
+   Multiple TSVs can be passed to `--extra` (or `export-tm --tsv`), applied left-to-right so later files win on duplicates. To emit tables without fonts, pass a non-existent path such as `--fonts NONE` (`--fonts ""` still falls back to `fonts/`). Check `untranslated_kr` == 0 and review `name_deviations` / `name_dev_top`.
 4. Install & verify MD5 on device:
    ```powershell
    python trickcal_tool.py install --packages output/Packages
@@ -93,6 +93,7 @@ Note: offline `--live-rw` replay skips `_verify_key_with_phone_table()` (writes 
    - Check if `key_fn` is no longer the first `bl` inside `hmac_fn`.
 3. **Unicorn emulation error (`derive_master_key_v3`)**:
    - Missing libc import (`取密钥函数用到了未模拟的外部函数 <name>`): add the import handler in `do_import()` inside `derive_master_key_v3()`.
+   - PLT stub layout mismatch: `.rela.plt` entries are mapped to `plt_lo + 32 + 16 * i`; update the stride/offset if a future linker/BTI build changes ARM64 PLT entry size.
    - Return value `X0 & 1 == 0`: game was not yet at main lobby when `live_rw.bin` was dumped, or `.bss` readiness state changed.
 4. **Round-trip decryption fails (`_verify_key_with_phone_table`)**:
    - Inspect first 4 bytes of `TextAsset.m_Script` to check whether magic/IV HMAC labels (`"check:"`, `"iv:"`, `"text-key"`) or envelope layout changed.
