@@ -25,6 +25,7 @@ Pass `--serial <device_id>` or set `ANDROID_SERIAL` when multiple ADB devices ar
 3. Verify:
    - `cache/latest_key.json` has `"verify": {"verified": true, ...}`
    - `audit_packages()` reports `"ok": true`, `"unity_flags": "0x243"`, `"errors": 0`.
+   - When updating to a newer game version whose obfuscated table filenames rotated, clear old files under `output/Packages/table/` beforehand (`cmd_build()` does not delete stale files there, and `install` pushes everything under `output/Packages/`).
 
 ## 2. Translate New Strings & Merge into TM
 
@@ -59,7 +60,7 @@ Pass `--serial <device_id>` or set `ANDROID_SERIAL` when multiple ADB devices ar
    ```
 3. Regenerate glossary when new characters/terms appear:
    - Extract candidates: `python tools/build_glossary.py "<patch_dir>\Packages" tools/glossary_auto.tsv`
-   - Record approved renderings in `tools/finalize_glossary.py` (`FINAL`, `ALT`, `EN_FIX`, `CHAR_NO_EN`, `PLACES`, `NOTE`)
+   - Record approved renderings in `tools/finalize_glossary.py` (`FINAL`, `ALT`, `EN_FIX`, `CHAR_NO_EN`, `PLACES`, `NOTE`; note `EXCLUDE` and `PLACES` currently use `.split()`, so use explicit set literals for space-containing Korean terms)
    - Generate `..\名字对照表.tsv`, `..\名字对照表.md`, and `names/名字对照表.tsv`:
      `python tools/finalize_glossary.py`
 4. Rebuild and audit (`build` + `audit`).
