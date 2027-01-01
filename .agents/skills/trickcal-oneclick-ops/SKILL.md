@@ -33,7 +33,7 @@ Pass `--serial <device_id>` or set `ANDROID_SERIAL` when multiple ADB devices ar
 2. Translate column 3 strictly following `..\名字对照表.tsv` (fallback `names/名字对照表.tsv`):
    - Keep `<...>` tags and format placeholders intact.
    - Escape newlines as literal `\n` (never raw newlines or Tabs inside cells).
-   - Save combined batch as `custom_extra_<YYYYMMDD>.tsv` in **UTF-8 without BOM** (`load_tsv_overrides()` opens with `encoding="utf-8"`, not `utf-8-sig`, so a BOM on row 0 breaks header/key detection).
+   - Save combined batch as `custom_extra_<YYYYMMDD>.tsv` in **UTF-8 without BOM** with header `key\tkorean\tchinese` (`load_tsv_overrides()` opens with `encoding="utf-8"` and skips row 0 only for `("表", "key", "hash", "id", "键")`, so a BOM or raw `key_or_hash` header from `untranslated_ui.tsv` will not be skipped cleanly).
 3. Rebuild offline & verify (copies `fonts/` into `output/Packages/fonts/` and runs full `audit_packages()` automatically):
    ```powershell
    python trickcal_tool.py build --orig-table work_pull/orig_table --extra custom_extra_<YYYYMMDD>.tsv
@@ -93,7 +93,7 @@ Note: offline `--live-rw` replay skips `_verify_key_with_phone_table()` (writes 
    - Check call depth between `hash_fn` -> `hmac_fn` -> `0x36`/`0x5c` pads (`_uses_hmac_pads` currently checks depth 0 and depth 1; extend if further outlined).
    - Check if `key_fn` is no longer the first `bl` inside `hmac_fn`.
 3. **Unicorn emulation error (`derive_master_key_v3`)**:
-   - Missing libc import (`取密钥函数用到了未模拟的外部函数 <name>`): add the import handler in `do_import()` inside `derive_master_key_v3()`.
+   - Missing libc import (`取密钥函数用到了未模拟的外部函数 <name>`): add the import handler in `do_import()` inside `derive_master_key_v3()`. Also note `do_import()` currently sets local `ret` without writing `mu.reg_write(UC_ARM64_REG_X0, ret)`; add that write if a future `key_fn` relies on return values from `malloc`/`calloc`/`strlen`.
    - PLT stub layout mismatch: `.rela.plt` entries are mapped to `plt_lo + 32 + 16 * i`; update the stride/offset if a future linker/BTI build changes ARM64 PLT entry size.
    - Return value `X0 & 1 == 0`: game was not yet at main lobby when `live_rw.bin` was dumped, or `.bss` readiness state changed.
 4. **Round-trip decryption fails (`_verify_key_with_phone_table`)**:
